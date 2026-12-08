@@ -3,34 +3,65 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   Archive,
+  ArrowUpToLine,
+  BellRing,
   Bookmark,
   Check,
+  ChevronDown,
+  Coffee,
   Copy,
+  Dices,
   GripVertical,
   Hash,
-  History,
+  LayoutGrid,
   Moon,
-  NotebookPen,
+  Pin,
+  Pipette,
   RefreshCw,
-  RotateCcw,
   Settings,
+  Timer,
+  Trash2,
+  Volume2,
   X,
 } from "lucide-react";
 import { api } from "./api";
-import type { AppData, DockLayout, NoteItem, WidgetId } from "./types";
+import type {
+  AppData,
+  DockLayout,
+  NoteItem,
+  TimerSnapshot,
+  WidgetId,
+} from "./types";
 import { UsagePanel } from "./components/UsagePanel";
 import { MemoComposer, MemoHistoryModal } from "./components/NotesPanel";
 import { CounterPanel } from "./components/CounterPanel";
 import { LinksPanel } from "./components/LinksPanel";
 import { DimmerPanel } from "./components/DimmerPanel";
+import { ColorPickerPanel } from "./components/ColorPickerPanel";
+import { AudioPanel } from "./components/AudioPanel";
+import { RandomPanel } from "./components/RandomPanel";
+import { TimerPanel, formatMmSs } from "./components/TimerPanel";
+import { AiQuickChat } from "./components/AiQuickChat";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { formatRelativeAge } from "./utils/textStats";
 
-const ALL_WIDGETS: WidgetId[] = ["links", "counter", "dimmer", "usage", "memo"];
+const ALL_WIDGETS: WidgetId[] = [
+  "links",
+  "counter",
+  "dimmer",
+  "rnd",
+  "usage",
+  "audio",
+  "picker",
+  "timer",
+];
+
+const LEFT_DEFAULTS: WidgetId[] = ["links", "counter", "dimmer", "rnd"];
+const RIGHT_DEFAULTS: WidgetId[] = ["usage", "audio", "picker", "timer"];
 
 const DEFAULT_DOCK: DockLayout = {
-  left: ["links", "counter", "dimmer"],
-  right: ["usage", "memo"],
+  left: LEFT_DEFAULTS,
+  right: RIGHT_DEFAULTS,
   hidden: [],
 };
 
@@ -53,7 +84,7 @@ function sanitizeDock(raw?: DockLayout | null): DockLayout {
   const hidden = clean(raw.hidden);
   for (const w of ALL_WIDGETS) {
     if (!seen.has(w)) {
-      if (w === "links" || w === "counter" || w === "dimmer") left.push(w);
+      if (LEFT_DEFAULTS.includes(w)) left.push(w);
       else right.push(w);
     }
   }
@@ -74,7 +105,19 @@ export function App() {
   const [dock, setDock] = useState<DockLayout>(DEFAULT_DOCK);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
+  const [aiChatActive, setAiChatActive] = useState(false);
   const [linkManageMode, setLinkManageMode] = useState(false);
+  const [audioRefreshNonce, setAudioRefreshNonce] = useState(0);
+  const [keepAwake, setKeepAwake] = useState(false);
+  const [counterText, setCounterText] = useState("");
+  const [timer, setTimer] = useState<TimerSnapshot>({
+    running: false,
+    ringing: false,
+    label: "",
+    remainingSeconds: 0,
+    totalSeconds: 0,
+  });
   const [usageShowRemaining, setUsageShowRemaining] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("spinset_usage_remaining");
@@ -84,8 +127,10 @@ export function App() {
     }
   });
   const [copiedMemoId, setCopiedMemoId] = useState<string | null>(null);
+  const [editingMemoId, setEditingMemoId] = useState<string | null>(null);
+  const [editingMemoDraft, setEditingMemoDraft] = useState("");
+  const [pinningWindow, setPinningWindow] = useState(false);
 
-  // Pure Pointer-Event drag & drop (100% reliable in WebView2)
   const [drag, setDrag] = useState<PointerDrag | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     side: "left" | "right";
@@ -102,40 +147,64 @@ export function App() {
   useEffect(() => {
     let active = true;
     (async () => {
-      const initialData = await api.getAppData();
+      const [initialData, initialAwake, initialTimer] = await Promise.all([
+        api.getAppData(),
+        api.getKeepAwake(),
+        api.getTimerState(),
+      ]);
       if (!active) return;
       setData(initialData);
       setDock(sanitizeDock(initialData.dockLayout));
+      setKeepAwake(initialAwake);
+      setTimer(initialTimer);
     })();
 
     const unlistenData = listen<AppData>("data-updated", (event) => {
       setData(event.payload);
     });
+    const unlistenAwake = listen<boolean>("keep-awake-changed", (event) => {
+      setKeepAwake(event.payload);
+    });
+    const unlistenTimer = listen<TimerSnapshot>("timer-tick", (event) => {
+      setTimer(event.payload);
+    });
+    const unlistenShown = listen("overlay-shown", () => {
+      setCounterText("");
+    });
+    const unlistenHidden = listen("overlay-hidden", () => {
+      setCounterText("");
+      setEditingMemoId(null);
+    });
 
     return () => {
       active = false;
       unlistenData.then((fn) => fn());
+      unlistenAwake.then((fn) => fn());
+      unlistenTimer.then((fn) => fn());
+      unlistenShown.then((fn) => fn());
+      unlistenHidden.then((fn) => fn());
     };
   }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (settingsOpen) setSettingsOpen(false);
+        if (editingMemoId) setEditingMemoId(null);
+        else if (settingsOpen) setSettingsOpen(false);
         else if (historyOpen) setHistoryOpen(false);
+        else if (toolsDrawerOpen) setToolsDrawerOpen(false);
         else api.hideMainWindow();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [settingsOpen, historyOpen]);
+  }, [editingMemoId, settingsOpen, historyOpen, toolsDrawerOpen]);
 
   const updateDock = (next: DockLayout) => {
     setDock(next);
     api.saveDockLayout(next).catch(() => {});
   };
 
-  // Global pointer listeners while dragging a widget
   useEffect(() => {
     if (!drag) return;
 
@@ -147,20 +216,17 @@ export function App() {
         { side: "left", el: leftColRef.current },
         { side: "right", el: rightColRef.current },
       ];
-
-      // Allow generous horizontal hit zone around each dock column
       for (const { side, el } of cols) {
         if (!el) continue;
         const rect = el.getBoundingClientRect();
-        if (cx >= rect.left - 36 && cx <= rect.right + 36) {
+        if (cx >= rect.left - 40 && cx <= rect.right + 40) {
           const cards = Array.from(
             el.querySelectorAll<HTMLElement>("[data-dock-card]")
           );
           let insertIdx = cards.length;
           for (let i = 0; i < cards.length; i++) {
             const cRect = cards[i].getBoundingClientRect();
-            const midY = cRect.top + cRect.height / 2;
-            if (cy < midY) {
+            if (cy < cRect.top + cRect.height / 2) {
               insertIdx = i;
               break;
             }
@@ -178,8 +244,7 @@ export function App() {
           prev.active ||
           Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY) > 5;
         if (moved) {
-          const target = computeDropTarget(e.clientX, e.clientY);
-          setDropTarget(target);
+          setDropTarget(computeDropTarget(e.clientX, e.clientY));
         }
         return { ...prev, x: e.clientX, y: e.clientY, active: moved };
       });
@@ -203,7 +268,11 @@ export function App() {
         const nextHidden = currentDock.hidden.filter((w) => w !== draggedId);
 
         let targetIdx = currentTarget.index;
-        if (sourceSide === currentTarget.side && sourceIdx !== -1 && sourceIdx < targetIdx) {
+        if (
+          sourceSide === currentTarget.side &&
+          sourceIdx !== -1 &&
+          sourceIdx < targetIdx
+        ) {
           targetIdx -= 1;
         }
 
@@ -230,8 +299,7 @@ export function App() {
   const toggleWidget = (id: WidgetId) => {
     const isHidden = dock.hidden.includes(id);
     if (isHidden) {
-      const targetSide =
-        id === "links" || id === "counter" || id === "dimmer" ? "left" : "right";
+      const targetSide = LEFT_DEFAULTS.includes(id) ? "left" : "right";
       updateDock({
         left: targetSide === "left" ? [...dock.left, id] : dock.left,
         right: targetSide === "right" ? [...dock.right, id] : dock.right,
@@ -258,7 +326,44 @@ export function App() {
     });
   };
 
-  // Memo operations
+  const toggleKeepAwake = async () => {
+    const next = await api.setKeepAwake(!keepAwake);
+    setKeepAwake(next);
+  };
+
+  const handlePickWindowToPin = async () => {
+    if (pinningWindow) return;
+    setPinningWindow(true);
+    try {
+      await api.pickWindowToPin();
+    } catch {
+      // ignore
+    } finally {
+      setPinningWindow(false);
+    }
+  };
+
+  const handleStartEditMemo = (memo: NoteItem) => {
+    setEditingMemoId(memo.id);
+    setEditingMemoDraft(memo.content);
+  };
+
+  const handleSaveEditMemo = (id: string) => {
+    if (!data) return;
+    const trimmed = editingMemoDraft.trim();
+    if (!trimmed) {
+      setEditingMemoId(null);
+      return;
+    }
+    const now = new Date().toISOString();
+    saveNotesList(
+      data.notes.map((n) =>
+        n.id === id ? { ...n, content: trimmed, updatedAt: now } : n
+      )
+    );
+    setEditingMemoId(null);
+  };
+
   const saveNotesList = (nextNotes: NoteItem[]) => {
     setData((prev) => (prev ? { ...prev, notes: nextNotes } : prev));
     api.saveNotes(nextNotes).catch(() => {});
@@ -273,8 +378,16 @@ export function App() {
       updatedAt: new Date().toISOString(),
       archived: false,
       archivedAt: null,
+      pinned: false,
     };
     saveNotesList([newMemo, ...data.notes]);
+  };
+
+  const handleTogglePinMemo = (id: string) => {
+    if (!data) return;
+    saveNotesList(
+      data.notes.map((n) => (n.id === id ? { ...n, pinned: !n.pinned } : n))
+    );
   };
 
   const handleArchiveMemo = (id: string) => {
@@ -282,7 +395,7 @@ export function App() {
     const now = new Date().toISOString();
     saveNotesList(
       data.notes.map((n) =>
-        n.id === id ? { ...n, archived: true, archivedAt: now } : n
+        n.id === id ? { ...n, archived: true, archivedAt: now, pinned: false } : n
       )
     );
   };
@@ -301,6 +414,11 @@ export function App() {
     saveNotesList(data.notes.filter((n) => n.id !== id));
   };
 
+  const handleClearArchivedMemos = () => {
+    if (!data) return;
+    saveNotesList(data.notes.filter((n) => !n.archived));
+  };
+
   const handleCopyMemo = async (note: NoteItem) => {
     try {
       await navigator.clipboard.writeText(note.content);
@@ -313,7 +431,9 @@ export function App() {
 
   if (!data) return null;
 
-  const activeMemos = data.notes.filter((n) => !n.archived);
+  const activeMemos = data.notes
+    .filter((n) => !n.archived)
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   const archivedMemos = data.notes.filter((n) => n.archived);
   const nowMs = Date.now();
 
@@ -324,8 +444,11 @@ export function App() {
     links: { title: "Link", icon: <Bookmark className="h-3.5 w-3.5" /> },
     counter: { title: "Count", icon: <Hash className="h-3.5 w-3.5" /> },
     dimmer: { title: "Dimmer", icon: <Moon className="h-3.5 w-3.5" /> },
+    rnd: { title: "RND", icon: <Dices className="h-3.5 w-3.5" /> },
     usage: { title: "Usage", icon: <Activity className="h-3.5 w-3.5" /> },
-    memo: { title: "Memo", icon: <NotebookPen className="h-3.5 w-3.5" /> },
+    audio: { title: "Audio", icon: <Volume2 className="h-3.5 w-3.5" /> },
+    picker: { title: "Picker", icon: <Pipette className="h-3.5 w-3.5" /> },
+    timer: { title: "Timer", icon: <Timer className="h-3.5 w-3.5" /> },
   };
 
   const renderWidgetHeaderRight = (id: WidgetId) => {
@@ -333,14 +456,52 @@ export function App() {
       return (
         <button
           onClick={() => setLinkManageMode((v) => !v)}
-          className={`rounded p-1 transition ${
+          className={`rounded-lg p-1 transition ${
             linkManageMode
-              ? "bg-indigo-500/25 text-indigo-200"
-              : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              ? "bg-[#eca968]/20 text-[#eca968]"
+              : "text-zinc-400 hover:bg-white/[0.1] hover:text-white"
           }`}
-          title="新增或移除連結"
+          title="新增、排序或移除連結"
         >
-          <Settings className="h-3 w-3" />
+          <Settings className="h-3.5 w-3.5" />
+        </button>
+      );
+    }
+    if (id === "dimmer" && data.dimmer?.enabled) {
+      return (
+        <button
+          onClick={() => api.raiseDimmerNow().catch(() => {})}
+          className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-[#eca968]"
+          title="重新將遮罩推至最上層"
+        >
+          <ArrowUpToLine className="h-3.5 w-3.5" />
+        </button>
+      );
+    }
+    if (id === "audio") {
+      return (
+        <button
+          onClick={() => setAudioRefreshNonce((n) => n + 1)}
+          className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-white"
+          title="重新掃描音訊裝置"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+        </button>
+      );
+    }
+    if (id === "picker" && (data.recentColors?.length ?? 0) > 0) {
+      return (
+        <button
+          onClick={() => {
+            api
+              .clearRecentColors()
+              .then((updated) => setData(updated))
+              .catch(() => {});
+          }}
+          className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-rose-300"
+          title="清除全部歷史色碼"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
         </button>
       );
     }
@@ -349,38 +510,26 @@ export function App() {
         <>
           <button
             onClick={toggleUsageMode}
-            className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:text-zinc-100"
+            className="rounded-lg border border-white/[0.12] bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:text-white"
             title="切換顯示「剩餘 % (100→0)」或「已用 % (0→100)」"
           >
             {usageShowRemaining ? "剩餘" : "已用"}
           </button>
           <button
             onClick={() => api.refreshStaleAccounts(true)}
-            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-white"
             title="依序更新全部啟用帳號"
           >
-            <RefreshCw className="h-3 w-3" />
+            <RefreshCw className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={() => setSettingsOpen(true)}
-            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-white"
             title="管理帳號與網址"
           >
-            <Settings className="h-3 w-3" />
+            <Settings className="h-3.5 w-3.5" />
           </button>
         </>
-      );
-    }
-    if (id === "memo") {
-      return (
-        <button
-          onClick={() => setHistoryOpen(true)}
-          className="flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-          title="檢視已封存的 Memo 歷史紀錄"
-        >
-          <History className="h-3 w-3" />
-          {archivedMemos.length > 0 && <span>{archivedMemos.length}</span>}
-        </button>
       );
     }
     return null;
@@ -401,10 +550,8 @@ export function App() {
       case "counter":
         return (
           <CounterPanel
-            text={data.counterText}
-            onChangeText={(counterText) =>
-              setData((prev) => (prev ? { ...prev, counterText } : prev))
-            }
+            text={counterText}
+            onChangeText={setCounterText}
           />
         );
       case "dimmer":
@@ -423,6 +570,8 @@ export function App() {
             }
           />
         );
+      case "rnd":
+        return <RandomPanel />;
       case "usage":
         return (
           <UsagePanel
@@ -431,8 +580,12 @@ export function App() {
             onOpenSettings={() => setSettingsOpen(true)}
           />
         );
-      case "memo":
-        return <MemoComposer onAddMemo={handleAddMemo} />;
+      case "audio":
+        return <AudioPanel refreshNonce={audioRefreshNonce} />;
+      case "picker":
+        return <ColorPickerPanel recentColors={data.recentColors ?? []} />;
+      case "timer":
+        return <TimerPanel timer={timer} onTimerUpdate={setTimer} />;
     }
   };
 
@@ -444,9 +597,9 @@ export function App() {
       <aside
         ref={side === "left" ? leftColRef : rightColRef}
         onClick={(e) => e.stopPropagation()}
-        className={`flex flex-col gap-3 shrink-0 min-h-[160px] transition-colors rounded-2xl p-1 ${
-          side === "left" ? "w-[275px]" : "w-[305px]"
-        } ${colHighlight ? "bg-indigo-500/10 ring-1 ring-indigo-500/35" : ""}`}
+        className={`flex flex-col gap-3 shrink-0 max-h-full overflow-y-auto custom-scroll rounded-2xl p-1 transition-colors ${
+          side === "left" ? "w-[325px]" : "w-[360px]"
+        } ${colHighlight ? "bg-[#eca968]/10 ring-1 ring-[#eca968]/45" : ""}`}
       >
         {items.map((id, idx) => {
           const isBeingDragged = drag?.active && drag.id === id;
@@ -461,17 +614,16 @@ export function App() {
             idx === items.length - 1;
 
           return (
-            <div key={id} data-dock-card={id} className="relative">
+            <div key={id} data-dock-card={id} className="relative shrink-0">
               {showLineBefore && (
-                <div className="mb-2 h-1 rounded-full bg-indigo-400 shadow-[0_0_8px_rgba(129,140,248,0.85)]" />
+                <div className="mb-2 h-1 rounded-full bg-[#eca968] shadow-[0_0_8px_rgba(236,169,104,0.75)]" />
               )}
 
               <div
-                className={`rounded-2xl border border-zinc-700/70 bg-zinc-950/90 backdrop-blur-xl shadow-[0_14px_38px_rgba(0,0,0,0.6)] overflow-hidden transition ${
+                className={`apple-card rounded-[20px] overflow-hidden transition ${
                   isBeingDragged ? "opacity-35 scale-[0.98]" : ""
                 }`}
               >
-                {/* Pointer-draggable header */}
                 <div
                   onPointerDown={(e) => {
                     if (
@@ -490,38 +642,37 @@ export function App() {
                       active: false,
                     });
                   }}
-                  className="flex h-8 cursor-grab active:cursor-grabbing items-center justify-between border-b border-zinc-800/80 bg-zinc-900/75 px-2.5 select-none"
+                  className="flex h-9 cursor-grab active:cursor-grabbing items-center justify-between border-b border-white/[0.08] bg-white/[0.04] px-3 select-none"
                 >
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                    <GripVertical className="h-3 w-3 text-zinc-500" />
-                    <span className="text-indigo-400">{widgetMeta[id].icon}</span>
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-zinc-100">
+                    <GripVertical className="h-3.5 w-3.5 text-zinc-500" />
+                    <span className="text-[#eca968]">{widgetMeta[id].icon}</span>
                     <span>{widgetMeta[id].title}</span>
                   </div>
-                  <div className="flex items-center gap-0.5">
+                  <div className="flex items-center gap-1">
                     {renderWidgetHeaderRight(id)}
                     <button
                       onClick={() => toggleWidget(id)}
-                      className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                      className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-white"
                       title="收起此工具"
                     >
-                      <X className="h-3 w-3" />
+                      <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
 
-                {/* Body */}
-                <div className="p-2.5">{renderWidgetBody(id)}</div>
+                <div className="p-3">{renderWidgetBody(id)}</div>
               </div>
 
               {showLineAfter && (
-                <div className="mt-2 h-1 rounded-full bg-indigo-400 shadow-[0_0_8px_rgba(129,140,248,0.85)]" />
+                <div className="mt-2 h-1 rounded-full bg-[#eca968] shadow-[0_0_8px_rgba(236,169,104,0.75)]" />
               )}
             </div>
           );
         })}
 
         {items.length === 0 && isDragActive && (
-          <div className="flex h-24 items-center justify-center rounded-2xl border border-dashed border-indigo-400/50 bg-indigo-500/10 text-xs text-indigo-200">
+          <div className="flex h-24 items-center justify-center rounded-2xl border border-dashed border-[#eca968]/50 bg-[#eca968]/10 text-xs text-[#f5cca2]">
             放開以移到此側
           </div>
         )}
@@ -532,144 +683,347 @@ export function App() {
   return (
     <div
       onClick={() => {
+        if (toolsDrawerOpen) {
+          setToolsDrawerOpen(false);
+          return;
+        }
         if (!settingsOpen && !historyOpen && !drag?.active) {
           api.hideMainWindow();
         }
       }}
-      className="flex h-screen w-screen flex-col overflow-hidden bg-black/30 backdrop-blur-[2px] text-zinc-100 select-none"
+      className="flex h-screen w-screen flex-col overflow-hidden bg-black/20 text-zinc-100 select-none"
     >
-      {/* Top Horizontal HUD Bar */}
-      <header className="flex shrink-0 justify-center pt-3 pb-2 px-4">
+      {/* Slim Apple Dynamic-Island Style Top HUD Bar */}
+      <header className="relative z-[600] flex shrink-0 justify-center pt-3 pb-2 px-4">
         <div
           onClick={(e) => e.stopPropagation()}
-          className="flex items-center gap-1.5 rounded-2xl border border-zinc-700/75 bg-zinc-950/92 px-3 py-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.7)] backdrop-blur-xl"
+          className="apple-pill relative flex items-center gap-2 rounded-2xl px-3.5 py-1.5"
         >
-          <div className="flex items-center gap-2 pr-2 border-r border-zinc-800">
-            <div className="flex h-5 w-5 items-center justify-center rounded-md bg-gradient-to-br from-indigo-500 to-emerald-500 text-[10px] font-bold text-white">
+          {/* Brand + Hotkey */}
+          <div className="flex items-center gap-2 pr-2 border-r border-white/[0.1]">
+            <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#eca968] text-xs font-bold text-[#1c1917] shadow-sm">
               S
             </div>
-            <span className="text-xs font-semibold tracking-tight text-zinc-100">
+            <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
               Spinset
             </span>
-            <span className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+            <span className="rounded-lg bg-white/[0.06] border border-white/[0.09] px-2 py-0.5 font-mono text-[11px] text-zinc-300">
               {data.settings.hotkey}
             </span>
           </div>
 
-          {/* 4 Widget Toggle Pills */}
-          <div className="flex items-center gap-1">
-            {ALL_WIDGETS.map((id) => {
-              const visible = !dock.hidden.includes(id);
-              return (
-                <button
-                  key={id}
-                  onClick={() => toggleWidget(id)}
-                  className={`flex items-center gap-1 rounded-xl px-2.5 py-1 text-xs font-medium transition ${
-                    visible
-                      ? "bg-indigo-600/90 text-white shadow-sm"
-                      : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                  }`}
-                >
-                  {widgetMeta[id].icon}
-                  <span>{widgetMeta[id].title}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Global Controls */}
-          <div className="flex items-center gap-1 pl-2 border-l border-zinc-800">
+          {/* Live Timer Pill (Dynamic Island style when countdown is active or ringing) */}
+          {(timer.totalSeconds > 0 || timer.ringing) && (
             <button
-              onClick={() => updateDock(DEFAULT_DOCK)}
-              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-              title="重設左右工具順序"
+              onClick={() => {
+                if (timer.ringing) {
+                  api.dismissTimerAlarm().then(setTimer).catch(() => {});
+                } else if (dock.hidden.includes("timer")) {
+                  toggleWidget("timer");
+                }
+              }}
+              className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-semibold transition ${
+                timer.ringing
+                  ? "bg-[#eca968] text-[#1c1917] shadow-[0_0_16px_rgba(236,169,104,0.6)] animate-pulse"
+                  : timer.running
+                    ? "bg-[#eca968]/20 border border-[#eca968]/45 font-mono text-[#f5cca2]"
+                    : "bg-white/[0.08] font-mono text-zinc-300"
+              }`}
+              title={
+                timer.ringing
+                  ? "點擊關閉計時提醒"
+                  : timer.label || "倒數計時器"
+              }
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              {timer.ringing ? (
+                <>
+                  <BellRing className="h-3.5 w-3.5 animate-bell-shake" />
+                  <span>
+                    {timer.label ? `${timer.label} 時間到了` : "時間到了！"}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Timer className="h-3.5 w-3.5 text-[#eca968]" />
+                  <span>{formatMmSs(timer.remainingSeconds)}</span>
+                </>
+              )}
             </button>
+          )}
+
+          {/* Compact Tools Drawer Button */}
+          <button
+            onClick={() => setToolsDrawerOpen((v) => !v)}
+            className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-medium transition ${
+              toolsDrawerOpen
+                ? "bg-white/[0.15] text-[#f5cca2]"
+                : "bg-white/[0.07] text-zinc-200 hover:bg-white/[0.12]"
+            }`}
+            title="開啟工具開關選單"
+          >
+            <LayoutGrid className="h-3.5 w-3.5 text-[#eca968]" />
+            <span>工具</span>
+            <ChevronDown
+              className={`h-3 w-3 transition-transform ${
+                toolsDrawerOpen ? "rotate-180" : ""
+              }`}
+            />
+          </button>
+
+          {/* Keep Awake (Caffeine) Toggle */}
+          <button
+            onClick={toggleKeepAwake}
+            className={`flex items-center gap-1 rounded-xl px-2.5 py-1 text-xs font-medium transition ${
+              keepAwake
+                ? "bg-[#eca968] text-[#1c1917] font-semibold shadow-sm"
+                : "text-zinc-300 hover:bg-white/[0.08] hover:text-white"
+            }`}
+            title={
+              keepAwake
+                ? "防休眠已開啟（螢幕與系統不會自動休眠），點擊關閉"
+                : "一鍵防休眠（防止螢幕關閉或電腦進入睡眠）"
+            }
+          >
+            <Coffee className="h-3.5 w-3.5" />
+            {keepAwake && <span>防休眠</span>}
+          </button>
+
+          {/* Always-on-Top Window Pin Picker */}
+          <button
+            onClick={handlePickWindowToPin}
+            disabled={pinningWindow}
+            className="flex items-center gap-1 rounded-xl px-2 py-1 text-xs font-medium text-zinc-300 hover:bg-white/[0.08] hover:text-[#eca968] disabled:opacity-40 transition"
+            title="任意視窗置頂釘選器（點擊後點選任一視窗即可置頂或取消置頂）"
+          >
+            <Pin className="h-3.5 w-3.5" />
+          </button>
+
+          {/* Settings + Hide */}
+          <div className="flex items-center gap-1 pl-1.5 border-l border-white/[0.1]">
             <button
-              onClick={() => setSettingsOpen(true)}
-              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-              title="設定與多帳號管理"
+              onClick={() => {
+                setToolsDrawerOpen(false);
+                setSettingsOpen(true);
+              }}
+              className="rounded-xl p-1.5 text-zinc-300 hover:bg-white/[0.1] hover:text-[#eca968]"
+              title="開啟設定"
             >
-              <Settings className="h-3.5 w-3.5" />
+              <Settings className="h-4 w-4" />
             </button>
             <button
               onClick={() => api.hideMainWindow()}
-              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              className="rounded-xl p-1.5 text-zinc-300 hover:bg-white/[0.1] hover:text-white"
               title="收起 (Esc)"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
+
+          {/* Floating Tools Toggle Popover */}
+          {toolsDrawerOpen && (
+            <div className="apple-card absolute left-1/2 top-12 -translate-x-1/2 w-[310px] rounded-2xl p-2.5 shadow-2xl">
+              <div className="px-1 pb-2 text-[11px] font-medium text-zinc-400">
+                顯示或隱藏桌面工具（拖曳卡片標題可排左右順序）
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {ALL_WIDGETS.map((id) => {
+                  const visible = !dock.hidden.includes(id);
+                  return (
+                    <button
+                      key={id}
+                      onClick={() => toggleWidget(id)}
+                      className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-medium transition ${
+                        visible
+                          ? "bg-white/[0.11] text-zinc-100 border border-[#eca968]/40"
+                          : "bg-white/[0.03] text-zinc-400 border border-white/[0.06] hover:bg-white/[0.07] hover:text-zinc-200"
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <span className={visible ? "text-[#eca968]" : "text-zinc-500"}>
+                          {widgetMeta[id].icon}
+                        </span>
+                        <span>{widgetMeta[id].title}</span>
+                      </span>
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          visible ? "bg-[#eca968]" : "bg-zinc-600"
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       </header>
 
-      {/* 3-Column Stage: Left List | Center Memo Feed | Right List */}
-      <main className="flex flex-1 min-h-0 items-start justify-between gap-5 px-5 pt-2 pb-5 overflow-hidden">
+      <main className="flex flex-1 min-h-0 items-stretch justify-between gap-5 px-5 pt-2 pb-5 overflow-hidden">
         {renderDockColumn("left", dock.left)}
 
-        {/* Center Memo Feed */}
-        <section className="flex-1 min-w-0 max-w-xl mx-auto flex flex-col gap-2.5 max-h-full overflow-y-auto custom-scroll px-1">
-          {activeMemos.map((memo) => (
-            <div
-              key={memo.id}
-              onClick={(e) => e.stopPropagation()}
-              className="group flex items-start justify-between gap-3 rounded-2xl border border-zinc-700/65 bg-zinc-950/88 px-4 py-3 shadow-[0_10px_30px_rgba(0,0,0,0.5)] backdrop-blur-xl hover:border-zinc-600/80 transition select-text"
-            >
-              <div className="min-w-0 flex-1">
-                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-zinc-100">
-                  {memo.content}
-                </p>
-                <div className="mt-1 text-[10px] text-zinc-500">
-                  {formatRelativeAge(memo.updatedAt, nowMs)}
-                </div>
-              </div>
+        <section className="flex flex-1 min-w-0 max-w-2xl mx-auto flex-col justify-between gap-3 min-h-0">
+          {!aiChatActive && (
+            <div className="flex flex-1 min-h-0 flex-col gap-2.5 px-1">
+              <MemoComposer
+                onAddMemo={handleAddMemo}
+                onOpenHistory={() => setHistoryOpen(true)}
+              />
 
-              <div className="flex shrink-0 items-center gap-1 pt-0.5">
-                <button
-                  onClick={() => handleCopyMemo(memo)}
-                  className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition"
-                  title="複製內容"
-                >
-                  {copiedMemoId === memo.id ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                </button>
-                <button
-                  onClick={() => handleArchiveMemo(memo.id)}
-                  className="rounded-lg border border-zinc-800 bg-zinc-900/80 p-1.5 text-zinc-400 hover:border-amber-500/40 hover:bg-amber-500/15 hover:text-amber-300 transition"
-                  title="封存此 Memo（移至歷史紀錄）"
-                >
-                  <Archive className="h-3.5 w-3.5" />
-                </button>
+              <div className="flex-1 min-h-0 overflow-y-auto custom-scroll space-y-2.5">
+                {activeMemos.map((memo) => {
+                  const isEditing = editingMemoId === memo.id;
+                  const editRows = Math.min(
+                    8,
+                    Math.max(2, editingMemoDraft.split("\n").length)
+                  );
+                  return (
+                    <div
+                      key={memo.id}
+                      onClick={(e) => e.stopPropagation()}
+                      className={`apple-card group flex items-start justify-between gap-3 rounded-[20px] px-4 py-3.5 transition select-text ${
+                        memo.pinned
+                          ? "!border-[#eca968]/45 shadow-[0_12px_32px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(236,169,104,0.16)]"
+                          : "hover:border-white/[0.2]"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        {isEditing ? (
+                          <div className="space-y-2">
+                            <textarea
+                              autoFocus
+                              rows={editRows}
+                              value={editingMemoDraft}
+                              onChange={(e) => setEditingMemoDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === "Enter" &&
+                                  !e.shiftKey &&
+                                  !e.nativeEvent.isComposing
+                                ) {
+                                  e.preventDefault();
+                                  handleSaveEditMemo(memo.id);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setEditingMemoId(null);
+                                }
+                              }}
+                              className="w-full resize-none rounded-xl border border-[#eca968]/60 bg-white/[0.05] p-2.5 text-[14px] leading-relaxed text-zinc-100 outline-none custom-scroll"
+                            />
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                onClick={() => setEditingMemoId(null)}
+                                className="rounded-lg px-2.5 py-1 text-xs text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+                              >
+                                取消
+                              </button>
+                              <button
+                                onClick={() => handleSaveEditMemo(memo.id)}
+                                className="rounded-lg bg-[#eca968] px-3 py-1 text-xs font-semibold text-[#1c1917] hover:bg-[#f2ba82]"
+                              >
+                                儲存
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <p
+                              onDoubleClick={() => handleStartEditMemo(memo)}
+                              title="雙擊編輯內容"
+                              className="cursor-text whitespace-pre-wrap break-words text-[14px] leading-relaxed text-zinc-100"
+                            >
+                              {memo.content}
+                            </p>
+                            <div className="mt-1.5 flex items-center gap-2 text-[11px] text-zinc-400">
+                              {memo.pinned && (
+                                <span className="inline-flex items-center gap-0.5 text-[#eca968] font-medium">
+                                  <Pin className="h-3 w-3" />
+                                  已釘選
+                                </span>
+                              )}
+                              <span>{formatRelativeAge(memo.updatedAt, nowMs)}</span>
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      {!isEditing && (
+                        <div className="flex shrink-0 items-center gap-1 pt-0.5">
+                          <button
+                            onClick={() => handleCopyMemo(memo)}
+                            className="opacity-0 group-hover:opacity-100 rounded-xl p-1.5 text-zinc-300 hover:bg-white/[0.1] hover:text-white transition"
+                            title="複製內容"
+                          >
+                            {copiedMemoId === memo.id ? (
+                              <Check className="h-4 w-4 text-emerald-400" />
+                            ) : (
+                              <Copy className="h-4 w-4" />
+                            )}
+                          </button>
+                          <button
+                            onClick={() => handleTogglePinMemo(memo.id)}
+                            className={`rounded-xl p-1.5 transition ${
+                              memo.pinned
+                                ? "border border-[#eca968]/40 bg-[#eca968]/15 text-[#eca968] hover:bg-[#eca968]/25"
+                                : "opacity-0 group-hover:opacity-100 text-zinc-400 hover:bg-white/[0.1] hover:text-[#eca968]"
+                            }`}
+                            title={memo.pinned ? "取消釘選" : "釘選在最上方"}
+                          >
+                            <Pin className="h-4 w-4" />
+                          </button>
+                          <button
+                            onClick={() => handleArchiveMemo(memo.id)}
+                            className="rounded-xl border border-white/[0.1] bg-white/[0.05] p-1.5 text-zinc-300 hover:border-[#eca968]/50 hover:bg-[#eca968]/15 hover:text-[#eca968] transition"
+                            title="封存此 Memo（移至歷史紀錄）"
+                          >
+                            <Archive className="h-4 w-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
-          ))}
+          )}
+
+          <AiQuickChat
+            aiSettings={
+              data.aiChat ?? {
+                backend: "agy_cli",
+                model: "gemini-4-hydrogen-low",
+                effort: "auto",
+              }
+            }
+            sessions={data.chatSessions ?? []}
+            onSaveAsMemo={handleAddMemo}
+            onChatOpenChange={setAiChatActive}
+            onDataUpdated={(chatSessions) =>
+              setData((prev) => (prev ? { ...prev, chatSessions } : prev))
+            }
+          />
         </section>
 
         {renderDockColumn("right", dock.right)}
       </main>
 
-      {/* Floating Drag Ghost while Pointer-Dragging */}
       {drag?.active && (
         <div
           style={{ left: drag.x + 12, top: drag.y - 16 }}
-          className="pointer-events-none fixed z-[900] flex items-center gap-2 rounded-xl border border-indigo-400/70 bg-zinc-950/95 px-3 py-1.5 text-xs font-semibold text-indigo-100 shadow-2xl backdrop-blur-xl"
+          className="apple-pill pointer-events-none fixed z-[900] flex items-center gap-2 rounded-xl border-[#eca968]/60 px-3 py-1.5 text-xs font-semibold text-[#f5cca2]"
         >
-          <GripVertical className="h-3.5 w-3.5 text-indigo-400" />
+          <GripVertical className="h-3.5 w-3.5 text-[#eca968]" />
           {widgetMeta[drag.id].icon}
           <span>{widgetMeta[drag.id].title}</span>
         </div>
       )}
 
-      {/* Separate Popup Modals */}
       {historyOpen && (
         <MemoHistoryModal
           archivedNotes={archivedMemos}
           onRestore={handleRestoreMemo}
           onDeletePermanent={handleDeleteMemoPermanent}
+          onClearAll={handleClearArchivedMemos}
           onClose={() => setHistoryOpen(false)}
         />
       )}

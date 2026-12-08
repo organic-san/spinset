@@ -17,6 +17,9 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -35,10 +38,12 @@ mod imp {
             settings: DimmerSettings,
             monitors: Vec<MonitorRect>,
             below_hwnd: Option<isize>,
+            ack: Option<mpsc::SyncSender<()>>,
         },
         RaiseTopmost {
             below_hwnd: Option<isize>,
         },
+        KeepAwake(bool),
         Shutdown,
     }
 
@@ -103,6 +108,7 @@ mod imp {
                                     settings,
                                     monitors,
                                     below_hwnd,
+                                    ack,
                                 } => {
                                     // Safety clamp: max 85% opacity so screen can never go pitch black
                                     let pct = settings.opacity_percent.min(85);
@@ -111,6 +117,9 @@ mod imp {
                                             DestroyWindow(h);
                                         }
                                         current_enabled = false;
+                                        if let Some(tx) = ack {
+                                            let _ = tx.send(());
+                                        }
                                         continue;
                                     }
 
@@ -179,6 +188,9 @@ mod imp {
                                             );
                                         }
                                     }
+                                    if let Some(tx) = ack {
+                                        let _ = tx.send(());
+                                    }
                                 }
                                 DimmerCmd::RaiseTopmost { below_hwnd } => {
                                     if !current_enabled || hwnds.is_empty() {
@@ -200,7 +212,17 @@ mod imp {
                                         );
                                     }
                                 }
+                                DimmerCmd::KeepAwake(active) => {
+                                    if active {
+                                        SetThreadExecutionState(
+                                            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+                                        );
+                                    } else {
+                                        SetThreadExecutionState(ES_CONTINUOUS);
+                                    }
+                                }
                                 DimmerCmd::Shutdown => {
+                                    SetThreadExecutionState(ES_CONTINUOUS);
                                     for h in hwnds.drain(..) {
                                         DestroyWindow(h);
                                     }
@@ -243,11 +265,32 @@ mod imp {
                 settings,
                 monitors,
                 below_hwnd,
+                ack: None,
             });
+        }
+
+        pub fn hide_sync(&self) {
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            self.push(DimmerCmd::Apply {
+                settings: DimmerSettings {
+                    enabled: false,
+                    opacity_percent: 0,
+                    exclude_from_capture: true,
+                    keep_on_top: false,
+                },
+                monitors: Vec::new(),
+                below_hwnd: None,
+                ack: Some(tx),
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
         }
 
         pub fn raise_topmost(&self, below_hwnd: Option<isize>) {
             self.push(DimmerCmd::RaiseTopmost { below_hwnd });
+        }
+
+        pub fn set_keep_awake(&self, active: bool) {
+            self.push(DimmerCmd::KeepAwake(active));
         }
 
         pub fn shutdown(&self) {
@@ -273,7 +316,9 @@ mod imp {
             _below_hwnd: Option<isize>,
         ) {
         }
+        pub fn hide_sync(&self) {}
         pub fn raise_topmost(&self, _below_hwnd: Option<isize>) {}
+        pub fn set_keep_awake(&self, _active: bool) {}
         pub fn shutdown(&self) {}
     }
 }

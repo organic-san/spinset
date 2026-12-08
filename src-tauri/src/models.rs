@@ -24,9 +24,9 @@ impl Provider {
 
     pub fn default_color(&self) -> &'static str {
         match self {
-            Provider::Claude => "#d97757",
-            Provider::Gemini => "#4e8df5",
-            Provider::Antigravity => "#10b981",
+            Provider::Claude => "#e88a5a",
+            Provider::Gemini => "#5b9bf8",
+            Provider::Antigravity => "#34d399",
         }
     }
 
@@ -100,6 +100,8 @@ pub struct NoteItem {
     pub archived: bool,
     #[serde(default)]
     pub archived_at: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +150,53 @@ impl Default for DimmerSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AiChatSettings {
+    /// "agy_cli" | "gemini_api"
+    pub backend: String,
+    /// Model ID ("default" omits --model for agy_cli)
+    pub model: String,
+    /// "low" | "medium" | "high" (used by agy_cli)
+    pub effort: String,
+}
+
+impl Default for AiChatSettings {
+    fn default() -> Self {
+        Self {
+            backend: "agy_cli".to_string(),
+            model: "gemini-4-hydrogen-low".to_string(),
+            effort: "auto".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyModelOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub role: String, // "user" | "assistant"
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSession {
+    pub id: String,
+    pub title: String,
+    pub model_label: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DockLayout {
     pub left: Vec<String>,
     pub right: Vec<String>,
@@ -162,8 +211,14 @@ impl Default for DockLayout {
                 "links".to_string(),
                 "counter".to_string(),
                 "dimmer".to_string(),
+                "rnd".to_string(),
             ],
-            right: vec!["usage".to_string(), "memo".to_string()],
+            right: vec![
+                "usage".to_string(),
+                "audio".to_string(),
+                "picker".to_string(),
+                "timer".to_string(),
+            ],
             hidden: vec![],
         }
     }
@@ -181,6 +236,18 @@ pub struct AppSettings {
     pub autostart: bool,
     #[serde(default)]
     pub use_offscreen_capture: bool,
+    #[serde(default = "default_bg_polling_enabled")]
+    pub background_polling_enabled: bool,
+    #[serde(default = "default_bg_polling_minutes")]
+    pub background_polling_minutes: u64,
+}
+
+fn default_bg_polling_enabled() -> bool {
+    true
+}
+
+fn default_bg_polling_minutes() -> u64 {
+    5
 }
 
 impl Default for AppSettings {
@@ -194,6 +261,8 @@ impl Default for AppSettings {
             follow_cursor_monitor: true,
             autostart: false,
             use_offscreen_capture: false,
+            background_polling_enabled: true,
+            background_polling_minutes: 5,
         }
     }
 }
@@ -213,6 +282,12 @@ pub struct AppData {
     pub dock_layout: DockLayout,
     #[serde(default)]
     pub dimmer: DimmerSettings,
+    #[serde(default)]
+    pub recent_colors: Vec<String>,
+    #[serde(default)]
+    pub ai_chat: AiChatSettings,
+    #[serde(default)]
+    pub chat_sessions: Vec<ChatSession>,
 }
 
 impl Default for AppData {
@@ -267,10 +342,11 @@ impl Default for AppData {
             notes: vec![NoteItem {
                 id: Uuid::new_v4().to_string(),
                 title: String::new(),
-                content: "歡迎使用 Spinset！在右側 Memo 輸入並按 + 會列出在中央，點右側封存圖示可歸檔至歷史紀錄。".to_string(),
+                content: "歡迎使用 Spinset！在上方輸入即可快速記下備忘，下方可直接透過 AI 快問。".to_string(),
                 updated_at: now,
                 archived: false,
                 archived_at: None,
+                pinned: false,
             }],
             links: vec![
                 QuickLink {
@@ -302,6 +378,9 @@ impl Default for AppData {
             widget_layout: HashMap::new(),
             dock_layout: DockLayout::default(),
             dimmer: DimmerSettings::default(),
+            recent_colors: vec!["#F6A85E".to_string(), "#34D399".to_string(), "#60A5FA".to_string()],
+            ai_chat: AiChatSettings::default(),
+            chat_sessions: Vec::new(),
         }
     }
 }
@@ -330,4 +409,38 @@ pub struct ExtractedPayload {
     pub weekly_resets_at: Option<String>,
     pub raw_snippet: Option<String>,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStatePayload {
+    pub devices: Vec<AudioDeviceInfo>,
+    pub volume_percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TimerSnapshot {
+    pub running: bool,
+    pub ringing: bool,
+    pub label: String,
+    pub remaining_seconds: u64,
+    pub total_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStreamChunk {
+    pub request_id: String,
+    pub delta: String,
+    pub full_text: String,
 }

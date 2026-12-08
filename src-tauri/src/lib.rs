@@ -1,27 +1,52 @@
+mod ai_chat;
+mod alarm;
+mod audio;
+mod color_picker;
 mod dimmer;
 mod extractor;
 mod models;
 mod storage;
+mod window_pin;
 
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::alarm::AlarmController;
 use crate::dimmer::{DimmerController, MonitorRect};
-use crate::extractor::{enqueue_account, enqueue_stale_accounts, open_login_webview, AppState};
-use crate::models::{
-    AccountConfig, AppData, AppSettings, DimmerSettings, DockLayout, FetchStatus, ManualUsageInput,
-    NoteItem, QuickLink, UsageSnapshot, WidgetRect,
+use crate::extractor::{
+    enqueue_account, enqueue_background_poll, enqueue_stale_accounts, open_login_webview, AppState,
 };
+use crate::models::{
+    AccountConfig, AgyModelOption, AiChatSettings, AppData, AppSettings, AudioStatePayload,
+    ChatMessage, ChatSession, DimmerSettings, DockLayout, FetchStatus, ManualUsageInput, NoteItem,
+    QuickLink, TimerSnapshot, UsageSnapshot, WidgetRect,
+};
+
+struct PickingGuard(Arc<AtomicBool>);
+impl Drop for PickingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct PickerActiveFlag(Arc<AtomicBool>);
+struct KeepAwakeFlag(Arc<AtomicBool>);
+struct TimerRuntime(Arc<Mutex<TimerSnapshot>>);
 
 /// Fits the transparent HUD overlay across the active monitor's work area (Win+G style).
 /// Using the work area avoids Windows DWM turning exclusive-fullscreen transparent windows black
@@ -114,12 +139,369 @@ fn raise_dimmer(app: &AppHandle) {
         let below = visible_main_hwnd(app);
         app.state::<DimmerController>().raise_topmost(below);
     }
+    keep_timer_alert_on_top(app);
+}
+
+#[cfg(windows)]
+fn keep_timer_alert_on_top(app: &AppHandle) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindowVisible, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    if let Some(win) = app.get_webview_window("timer-alert") {
+        if let Ok(hwnd) = win.hwnd() {
+            unsafe {
+                if IsWindowVisible(hwnd.0 as HWND) != 0 {
+                    SetWindowPos(
+                        hwnd.0 as HWND,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_timer_alert_on_top(_app: &AppHandle) {}
+
+fn position_timer_alert_window(app: &AppHandle, alert_win: &tauri::WebviewWindow) {
+    let follow = {
+        let state = app.state::<AppState>();
+        let data = state.data.lock().unwrap();
+        data.settings.follow_cursor_monitor
+    };
+    let ref_win = app
+        .get_webview_window("main")
+        .unwrap_or_else(|| alert_win.clone());
+
+    let target_monitor = if follow {
+        app.cursor_position()
+            .ok()
+            .and_then(|cursor| {
+                ref_win.available_monitors().ok().and_then(|monitors| {
+                    monitors.into_iter().find(|m| {
+                        let pos = m.position();
+                        let size = m.size();
+                        let x0 = pos.x as f64;
+                        let y0 = pos.y as f64;
+                        cursor.x >= x0
+                            && cursor.x <= x0 + size.width as f64
+                            && cursor.y >= y0
+                            && cursor.y <= y0 + size.height as f64
+                    })
+                })
+            })
+            .or_else(|| ref_win.primary_monitor().ok().flatten())
+    } else {
+        ref_win.primary_monitor().ok().flatten()
+    };
+
+    if let Some(monitor) = target_monitor {
+        let wa = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let phys_w = (480.0 * scale).round() as i32;
+        let top_margin = (24.0 * scale).round() as i32;
+        let x = wa.position.x + ((wa.size.width as i32 - phys_w) / 2).max(0);
+        let y = wa.position.y + top_margin;
+        let _ = alert_win.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+fn show_timer_alert_window(app: &AppHandle) {
+    let win = if let Some(existing) = app.get_webview_window("timer-alert") {
+        existing
+    } else {
+        match WebviewWindowBuilder::new(
+            app,
+            "timer-alert",
+            WebviewUrl::App("index.html#timer-alert".into()),
+        )
+        .title("Spinset 計時提醒")
+        .inner_size(480.0, 118.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        {
+            Ok(w) => w,
+            Err(err) => {
+                eprintln!("Failed to create timer-alert window: {err}");
+                return;
+            }
+        }
+    };
+
+    position_timer_alert_window(app, &win);
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SW_SHOWNOACTIVATE,
+        };
+        if let Ok(hwnd) = win.hwnd() {
+            unsafe {
+                ShowWindow(hwnd.0 as HWND, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    hwnd.0 as HWND,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            let _ = win.show();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win.show();
+    }
+}
+
+fn hide_timer_alert_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("timer-alert") {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            if let Ok(hwnd) = win.hwnd() {
+                unsafe {
+                    ShowWindow(hwnd.0 as HWND, SW_HIDE);
+                }
+            }
+        }
+        let _ = win.hide();
+    }
+}
+
+#[cfg(windows)]
+fn cancel_alt_menu_latch() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_NONAME,
+    };
+    // Injecting a harmless VK_NONAME tap tells Windows & Electron/VS Code that Alt was part of a chord,
+    // preventing Alt key-up from latching focus onto the application's menu bar.
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_NONAME,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_NONAME,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn cancel_alt_menu_latch() {}
+
+#[cfg(windows)]
+fn capture_previous_foreground(app: &AppHandle) {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() {
+        return;
+    }
+    let mut pid: u32 = 0;
+    let tid = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    let self_pid = unsafe { GetCurrentProcessId() };
+    if pid != 0 && pid != self_pid {
+        let mut focus_hwnd: isize = 0;
+        if tid != 0 {
+            let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
+            gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if unsafe { GetGUIThreadInfo(tid, &mut gui) } != 0 && !gui.hwndFocus.is_null() {
+                focus_hwnd = gui.hwndFocus as isize;
+            }
+        }
+        let state = app.state::<AppState>();
+        *state.last_foreground.lock().unwrap() = Some((fg as isize, focus_hwnd, pid));
+    }
+}
+
+#[cfg(not(windows))]
+fn capture_previous_foreground(_app: &AppHandle) {}
+
+#[cfg(windows)]
+fn dismiss_and_restore_windows(app: AppHandle, prev: Option<(isize, isize, u32)>, restore_focus: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SetFocus, VK_MENU,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowThreadProcessId, IsWindow, SetForegroundWindow, GUITHREADINFO,
+    };
+
+    if !restore_focus {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        app.state::<DimmerController>().raise_topmost(None);
+        return;
+    }
+
+    // Run on a short-lived thread so we can cleanly absorb Alt key-up BEFORE hiding Spinset,
+    // ensuring VS Code / Electron never sees a stray Alt key-up that activates its menubar!
+    std::thread::spawn(move || unsafe {
+        if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+            cancel_alt_menu_latch();
+            for _ in 0..16 {
+                if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        if let Some((top_raw, _, pid)) = prev {
+            if pid != 0 {
+                AllowSetForegroundWindow(pid);
+            }
+            let top_hwnd = top_raw as HWND;
+            if !top_hwnd.is_null() && IsWindow(top_hwnd) != 0 {
+                // Hand foreground directly to target while Spinset still holds foreground rights
+                SetForegroundWindow(top_hwnd);
+            }
+        }
+
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        app.state::<DimmerController>().raise_topmost(None);
+
+        let Some((top_raw, focus_raw, _)) = prev else {
+            return;
+        };
+        let top_hwnd = top_raw as HWND;
+        let focus_hwnd = focus_raw as HWND;
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if top_hwnd.is_null() || IsWindow(top_hwnd) == 0 {
+            return;
+        }
+
+        let target_tid = GetWindowThreadProcessId(top_hwnd, std::ptr::null_mut());
+        let need_fg = GetForegroundWindow() != top_hwnd;
+        let need_focus = if target_tid != 0 {
+            let mut gui: GUITHREADINFO = std::mem::zeroed();
+            gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            GetGUIThreadInfo(target_tid, &mut gui) != 0 && gui.hwndFocus.is_null()
+        } else {
+            false
+        };
+
+        // Only attach & intervene if foreground or focus actually dropped
+        if need_fg || need_focus {
+            let cur_tid = GetCurrentThreadId();
+            let fg_now = GetForegroundWindow();
+            let fg_tid = if !fg_now.is_null() {
+                GetWindowThreadProcessId(fg_now, std::ptr::null_mut())
+            } else {
+                0
+            };
+
+            let attached_fg = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            if need_fg {
+                BringWindowToTop(top_hwnd);
+                SetForegroundWindow(top_hwnd);
+            }
+            if need_focus {
+                if !focus_hwnd.is_null() && IsWindow(focus_hwnd) != 0 {
+                    SetFocus(focus_hwnd);
+                } else {
+                    SetFocus(top_hwnd);
+                }
+            }
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+    });
+}
+
+fn dismiss_main_window(app: &AppHandle, restore_focus: bool) {
+    let _ = app.emit("overlay-hidden", ());
+    let prev = {
+        let state = app.state::<AppState>();
+        let val = state.last_foreground.lock().unwrap().take();
+        val
+    };
+    #[cfg(windows)]
+    {
+        dismiss_and_restore_windows(app.clone(), prev, restore_focus);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (prev, restore_focus);
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
+    // Cancel any Alt-menu latch in the currently active window (e.g. VS Code) before taking focus
+    cancel_alt_menu_latch();
+    capture_previous_foreground(app);
     let follow = {
         let state = app.state::<AppState>();
         let data = state.data.lock().unwrap();
@@ -140,8 +522,7 @@ fn toggle_main_window(app: &AppHandle) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
-        app.state::<DimmerController>().raise_topmost(None);
+        dismiss_main_window(app, true);
     } else {
         show_main_window(app);
     }
@@ -185,9 +566,13 @@ fn save_settings(
 
     let autostart_mgr = app.autolaunch();
     if settings.autostart {
-        let _ = autostart_mgr.enable();
-    } else {
-        let _ = autostart_mgr.disable();
+        autostart_mgr
+            .enable()
+            .map_err(|e| format!("啟用開機自動啟動失敗: {e}"))?;
+    } else if autostart_mgr.is_enabled().unwrap_or(false) {
+        autostart_mgr
+            .disable()
+            .map_err(|e| format!("關閉開機自動啟動失敗: {e}"))?;
     }
 
     let updated = {
@@ -212,7 +597,8 @@ fn save_notes(
         let mut data = state.data.lock().unwrap();
         data.notes = notes;
         let cloned = data.clone();
-        storage::save_data(&app, &cloned)?;
+        storage::save_config(&app, &cloned)?;
+        storage::save_archive(&app, &cloned.notes)?;
         cloned
     };
     Ok(updated)
@@ -276,6 +662,411 @@ fn raise_dimmer_now(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn pick_screen_color(app: AppHandle) -> Result<Option<String>, String> {
+    let pick_flag = Arc::clone(&app.state::<PickerActiveFlag>().0);
+    pick_flag.store(true, Ordering::SeqCst);
+    let _guard = PickingGuard(pick_flag);
+
+    // Hide main HUD and synchronously destroy Dimmer windows so DWM completely removes both overlays
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+    let saved_dimmer = {
+        let st = app.state::<AppState>();
+        let d = st.data.lock().unwrap();
+        d.dimmer.clone()
+    };
+    if saved_dimmer.enabled {
+        app.state::<DimmerController>().hide_sync();
+    }
+
+    // Wait for Windows 11 DWM fade-out animation to fully clear before BitBlt capture
+    tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+
+    let picked = tauri::async_runtime::spawn_blocking(color_picker::pick_screen_color_blocking)
+        .await
+        .map_err(|e| format!("取色執行緒錯誤: {e}"))??;
+
+    // Restore Dimmer & Spinset HUD
+    if saved_dimmer.enabled {
+        sync_dimmer(&app);
+    }
+    show_main_window(&app);
+
+    if let Some(ref hex) = picked {
+        let updated = {
+            let st = app.state::<AppState>();
+            let mut data = st.data.lock().unwrap();
+            data.recent_colors.retain(|c| !c.eq_ignore_ascii_case(hex));
+            data.recent_colors.insert(0, hex.clone());
+            data.recent_colors.truncate(6);
+            let cloned = data.clone();
+            let _ = storage::save_data(&app, &cloned);
+            cloned
+        };
+        let _ = app.emit("data-updated", updated);
+    }
+
+    Ok(picked)
+}
+
+#[tauri::command]
+async fn pick_window_to_pin(
+    app: AppHandle,
+) -> Result<Option<window_pin::WindowPinResult>, String> {
+    let flag = Arc::clone(&app.state::<PickerActiveFlag>().0);
+    flag.store(true, Ordering::SeqCst);
+    let _guard = PickingGuard(flag);
+
+    let saved_dimmer = {
+        let st = app.state::<AppState>();
+        let d = st.data.lock().unwrap();
+        d.dimmer.clone()
+    };
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    if saved_dimmer.enabled {
+        app.state::<DimmerController>().hide_sync();
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+
+    let result = tauri::async_runtime::spawn_blocking(window_pin::pick_and_toggle_window_pin)
+        .await
+        .map_err(|e| format!("視窗釘選執行緒錯誤: {e}"))??;
+
+    if saved_dimmer.enabled {
+        sync_dimmer(&app);
+    }
+
+    // If user cancelled (Esc / right click), return to Spinset HUD;
+    // if user pinned/unpinned a window, stay on desktop so they can immediately use it!
+    if result.is_none() {
+        show_main_window(&app);
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+fn clear_recent_colors(app: AppHandle, state: State<'_, AppState>) -> Result<AppData, String> {
+    let updated = {
+        let mut data = state.data.lock().unwrap();
+        data.recent_colors.clear();
+        let cloned = data.clone();
+        storage::save_data(&app, &cloned)?;
+        cloned
+    };
+    let _ = app.emit("data-updated", updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn fetch_agy_models() -> Result<Vec<AgyModelOption>, String> {
+    ai_chat::list_agy_models().await
+}
+
+#[tauri::command]
+async fn fetch_gemini_api_models() -> Result<Vec<AgyModelOption>, String> {
+    ai_chat::list_gemini_api_models().await
+}
+
+#[tauri::command]
+fn set_keep_awake(app: AppHandle, active: bool) -> bool {
+    app.state::<KeepAwakeFlag>().0.store(active, Ordering::SeqCst);
+    app.state::<DimmerController>().set_keep_awake(active);
+    let _ = app.emit("keep-awake-changed", active);
+    active
+}
+
+#[tauri::command]
+fn get_keep_awake(app: AppHandle) -> bool {
+    app.state::<KeepAwakeFlag>().0.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn get_timer_state(app: AppHandle) -> TimerSnapshot {
+    app.state::<TimerRuntime>().0.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn start_timer(app: AppHandle, seconds: u64, label: Option<String>) -> TimerSnapshot {
+    app.state::<AlarmController>().stop();
+    hide_timer_alert_window(&app);
+    let secs = seconds.max(1).min(86400);
+    let snap = {
+        let rt = app.state::<TimerRuntime>();
+        let mut t = rt.0.lock().unwrap();
+        t.ringing = false;
+        if t.remaining_seconds > 0 && !t.running && seconds == t.remaining_seconds {
+            t.running = true;
+        } else {
+            t.running = true;
+            t.total_seconds = secs;
+            t.remaining_seconds = secs;
+            t.label = label
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+        }
+        t.clone()
+    };
+    let _ = app.emit("timer-tick", snap.clone());
+    snap
+}
+
+#[tauri::command]
+fn pause_timer(app: AppHandle) -> TimerSnapshot {
+    let snap = {
+        let rt = app.state::<TimerRuntime>();
+        let mut t = rt.0.lock().unwrap();
+        t.running = false;
+        t.clone()
+    };
+    let _ = app.emit("timer-tick", snap.clone());
+    snap
+}
+
+#[tauri::command]
+fn reset_timer(app: AppHandle) -> TimerSnapshot {
+    app.state::<AlarmController>().stop();
+    hide_timer_alert_window(&app);
+    let snap = {
+        let rt = app.state::<TimerRuntime>();
+        let mut t = rt.0.lock().unwrap();
+        *t = TimerSnapshot::default();
+        t.clone()
+    };
+    let _ = app.emit("timer-tick", snap.clone());
+    snap
+}
+
+#[tauri::command]
+fn dismiss_timer_alarm(app: AppHandle) -> TimerSnapshot {
+    app.state::<AlarmController>().stop();
+    hide_timer_alert_window(&app);
+    let snap = {
+        let rt = app.state::<TimerRuntime>();
+        let mut t = rt.0.lock().unwrap();
+        t.ringing = false;
+        if !t.running && t.remaining_seconds == 0 {
+            *t = TimerSnapshot::default();
+        }
+        t.clone()
+    };
+    let _ = app.emit("timer-tick", snap.clone());
+    snap
+}
+
+#[tauri::command]
+fn snooze_timer(app: AppHandle, seconds: u64) -> TimerSnapshot {
+    let prev_label = {
+        let rt = app.state::<TimerRuntime>();
+        let t = rt.0.lock().unwrap();
+        t.label.clone()
+    };
+    let label = if prev_label.is_empty() {
+        "延後提醒".to_string()
+    } else {
+        prev_label
+    };
+    start_timer(app, seconds, Some(label))
+}
+
+#[tauri::command]
+fn get_audio_state() -> Result<AudioStatePayload, String> {
+    audio::get_audio_state()
+}
+
+#[tauri::command]
+fn set_default_audio_device(device_id: String) -> Result<AudioStatePayload, String> {
+    audio::set_default_audio_device(&device_id)?;
+    audio::get_audio_state()
+}
+
+#[tauri::command]
+fn set_master_volume(volume_percent: u8, muted: Option<bool>) -> Result<AudioStatePayload, String> {
+    audio::set_master_volume(volume_percent, muted)?;
+    audio::get_audio_state()
+}
+
+#[tauri::command]
+fn save_ai_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ai_chat: AiChatSettings,
+) -> Result<AppData, String> {
+    let updated = {
+        let mut data = state.data.lock().unwrap();
+        data.ai_chat = ai_chat;
+        let cloned = data.clone();
+        storage::save_data(&app, &cloned)?;
+        cloned
+    };
+    let _ = app.emit("data-updated", updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+fn save_gemini_api_key(key: String) -> Result<bool, String> {
+    ai_chat::save_gemini_api_key(&key)?;
+    Ok(ai_chat::has_gemini_api_key())
+}
+
+#[tauri::command]
+fn has_gemini_api_key() -> bool {
+    ai_chat::has_gemini_api_key()
+}
+
+#[tauri::command]
+async fn send_ai_prompt(
+    app: AppHandle,
+    request_id: String,
+    session_id: Option<String>,
+    prompt: String,
+) -> Result<ChatSession, String> {
+    let trimmed = prompt.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("請輸入訊息內容".to_string());
+    }
+
+    let (ai_settings, existing_history) = {
+        let st = app.state::<AppState>();
+        let data = st.data.lock().unwrap();
+        let hist = session_id
+            .as_deref()
+            .and_then(|sid| data.chat_sessions.iter().find(|s| s.id == sid))
+            .map(|s| s.messages.clone())
+            .unwrap_or_default();
+        (data.ai_chat.clone(), hist)
+    };
+
+    let reply = ai_chat::send_ai_message_stream(
+        &app,
+        &request_id,
+        &ai_settings,
+        &existing_history,
+        &trimmed,
+    )
+    .await?;
+    let now = Utc::now().to_rfc3339();
+    let model_label = if ai_settings.backend == "gemini_api" {
+        format!(
+            "API · {}",
+            if ai_settings.model == "default" || ai_settings.model.trim().is_empty() {
+                "gemini-2.5-flash"
+            } else {
+                ai_settings.model.trim()
+            }
+        )
+    } else if ai_settings.model == "default" || ai_settings.model.trim().is_empty() {
+        "agy · 預設模型".to_string()
+    } else {
+        format!("agy · {}", ai_settings.model.trim())
+    };
+
+    let (saved_session, updated_data) = {
+        let st = app.state::<AppState>();
+        let mut data = st.data.lock().unwrap();
+        let target_id = session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        if let Some(pos) = data.chat_sessions.iter().position(|s| s.id == target_id) {
+            let mut sess = data.chat_sessions.remove(pos);
+            sess.messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: trimmed,
+                created_at: now.clone(),
+            });
+            sess.messages.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: reply,
+                created_at: now.clone(),
+            });
+            sess.updated_at = now;
+            sess.model_label = model_label;
+            let ret = sess.clone();
+            data.chat_sessions.insert(0, sess);
+            data.chat_sessions.truncate(50);
+            let cloned = data.clone();
+            storage::save_chats(&app, &cloned.chat_sessions)?;
+            (ret, cloned)
+        } else {
+            let title: String = trimmed.chars().take(28).collect();
+            let sess = ChatSession {
+                id: target_id,
+                title,
+                model_label,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                messages: vec![
+                    ChatMessage {
+                        role: "user".to_string(),
+                        content: trimmed,
+                        created_at: now.clone(),
+                    },
+                    ChatMessage {
+                        role: "assistant".to_string(),
+                        content: reply,
+                        created_at: now,
+                    },
+                ],
+            };
+            let ret = sess.clone();
+            data.chat_sessions.insert(0, sess);
+            data.chat_sessions.truncate(50);
+            let cloned = data.clone();
+            storage::save_chats(&app, &cloned.chat_sessions)?;
+            (ret, cloned)
+        }
+    };
+
+    let _ = app.emit("data-updated", updated_data);
+    Ok(saved_session)
+}
+
+#[tauri::command]
+fn delete_chat_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<AppData, String> {
+    let updated = {
+        let mut data = state.data.lock().unwrap();
+        data.chat_sessions.retain(|s| s.id != session_id);
+        let cloned = data.clone();
+        storage::save_chats(&app, &cloned.chat_sessions)?;
+        cloned
+    };
+    let _ = app.emit("data-updated", updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+fn clear_chat_sessions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppData, String> {
+    let updated = {
+        let mut data = state.data.lock().unwrap();
+        data.chat_sessions.clear();
+        let cloned = data.clone();
+        storage::save_chats(&app, &cloned.chat_sessions)?;
+        cloned
+    };
+    let _ = app.emit("data-updated", updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_data_dir_path(app: AppHandle) -> String {
+    storage::app_dir(&app)
+        .map(|d| d.display().to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 fn save_links(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -324,6 +1115,26 @@ fn upsert_account(
                 ..Default::default()
             };
             data.accounts.push(account);
+        }
+        let cloned = data.clone();
+        storage::save_data(&app, &cloned)?;
+        cloned
+    };
+    let _ = app.emit("data-updated", updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+fn toggle_account_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    enabled: bool,
+) -> Result<AppData, String> {
+    let updated = {
+        let mut data = state.data.lock().unwrap();
+        if let Some(acc) = data.accounts.iter_mut().find(|a| a.id == account_id) {
+            acc.enabled = enabled;
         }
         let cloned = data.clone();
         storage::save_data(&app, &cloned)?;
@@ -393,7 +1204,7 @@ fn refresh_stale_accounts(app: AppHandle, force: bool) {
 
 #[tauri::command]
 fn refresh_account_now(app: AppHandle, account_id: String) {
-    enqueue_account(&app, account_id, true);
+    enqueue_account(&app, account_id, true, None);
 }
 
 /// MUST be async on Windows so creating a WebviewWindow never deadlocks the WebView2 UI thread!
@@ -456,14 +1267,12 @@ fn get_pinned(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 fn hide_main_window(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
-    app.state::<DimmerController>().raise_topmost(None);
+    dismiss_main_window(&app, true);
 }
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
+    app.state::<AlarmController>().stop();
     app.state::<DimmerController>().shutdown();
     app.exit(0);
 }
@@ -471,15 +1280,22 @@ fn quit_app(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--hidden"]),
         ))
         .setup(|app| {
             let handle = app.handle().clone();
-            let initial_data = storage::load_data(&handle);
+            let mut initial_data = storage::load_data(&handle);
+            if let Ok(actual_autostart) = app.autolaunch().is_enabled() {
+                initial_data.settings.autostart = actual_autostart;
+            }
             let initial_hotkey = initial_data.settings.hotkey.clone();
             let follow_cursor = initial_data.settings.follow_cursor_monitor;
 
@@ -488,10 +1304,62 @@ pub fn run() {
             let running_capture_labels = Arc::new(Mutex::new(HashMap::new()));
             let open_login_accounts = Arc::new(Mutex::new(HashSet::new()));
 
+            let picker_active = Arc::new(AtomicBool::new(false));
+            let keep_awake = Arc::new(AtomicBool::new(false));
+            let timer_rt = Arc::new(Mutex::new(TimerSnapshot::default()));
+            app.manage(PickerActiveFlag(Arc::clone(&picker_active)));
+            app.manage(KeepAwakeFlag(Arc::clone(&keep_awake)));
+            app.manage(TimerRuntime(Arc::clone(&timer_rt)));
+            app.manage(AlarmController::new());
             app.manage(DimmerController::new());
+
+            // 1-second background countdown timer loop with melodic chime + floating alert banner + notification
+            let handle_for_timer = handle.clone();
+            let timer_for_loop = Arc::clone(&timer_rt);
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    ticker.tick().await;
+                    let (finished_label, tick_snap) = {
+                        let mut t = timer_for_loop.lock().unwrap();
+                        if !t.running {
+                            continue;
+                        }
+                        if t.remaining_seconds > 1 {
+                            t.remaining_seconds -= 1;
+                            (None, Some(t.clone()))
+                        } else {
+                            t.remaining_seconds = 0;
+                            t.running = false;
+                            t.ringing = true;
+                            let lbl = if t.label.is_empty() {
+                                "倒數計時完成！".to_string()
+                            } else {
+                                format!("「{}」時間到了！", t.label)
+                            };
+                            (Some(lbl), Some(t.clone()))
+                        }
+                    };
+                    if let Some(snap) = tick_snap {
+                        let _ = handle_for_timer.emit("timer-tick", snap);
+                    }
+                    if let Some(msg) = finished_label {
+                        let _ = handle_for_timer.emit("timer-finished", msg.clone());
+                        handle_for_timer.state::<AlarmController>().start_chime_loop();
+                        show_timer_alert_window(&handle_for_timer);
+                        let _ = handle_for_timer
+                            .notification()
+                            .builder()
+                            .title("Spinset 計時器")
+                            .body(&msg)
+                            .show();
+                    }
+                }
+            });
             app.manage(AppState {
                 data: Mutex::new(initial_data),
                 is_pinned: Mutex::new(false),
+                last_foreground: Mutex::new(None),
                 capture_tx: tx,
                 active_captures,
                 running_capture_labels,
@@ -500,12 +1368,38 @@ pub fn run() {
 
             extractor::spawn_capture_worker(handle.clone(), rx);
 
+            // Background K-minute automatic usage polling scheduler (runs one account at a time in background)
+            let handle_for_poll = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                // Short initial grace delay so startup stays snappy
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
+                loop {
+                    ticker.tick().await;
+                    let (enabled, interval_mins) = {
+                        let st = handle_for_poll.state::<AppState>();
+                        let d = st.data.lock().unwrap();
+                        (
+                            d.settings.background_polling_enabled,
+                            d.settings.background_polling_minutes.max(1),
+                        )
+                    };
+                    if enabled {
+                        enqueue_background_poll(&handle_for_poll, interval_mins);
+                    }
+                }
+            });
+
             // Periodic keep-on-top watchdog for the screen dimmer (counters aggressive topmost apps like Paint)
             let handle_for_dimmer = handle.clone();
+            let picker_flag_for_watchdog = Arc::clone(&picker_active);
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
                 loop {
                     ticker.tick().await;
+                    if picker_flag_for_watchdog.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let should_keep = {
                         let st = handle_for_dimmer.state::<AppState>();
                         let d = st.data.lock().unwrap();
@@ -523,6 +1417,8 @@ pub fn run() {
 
             let show_item =
                 MenuItem::with_id(app, "toggle", "展開 / 收起 Spinset", true, None::<&str>)?;
+            let awake_item =
+                MenuItem::with_id(app, "toggle_awake", "開啟 / 關閉防休眠", true, None::<&str>)?;
             let dimmer_item =
                 MenuItem::with_id(app, "toggle_dimmer", "開啟 / 關閉螢幕遮罩", true, None::<&str>)?;
             let raise_dimmer_item =
@@ -534,6 +1430,7 @@ pub fn run() {
                 app,
                 &[
                     &show_item,
+                    &awake_item,
                     &dimmer_item,
                     &raise_dimmer_item,
                     &refresh_item,
@@ -546,6 +1443,13 @@ pub fn run() {
                 .tooltip("Spinset 螢幕懸浮工具")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => toggle_main_window(app),
+                    "toggle_awake" => {
+                        let cur = app.state::<KeepAwakeFlag>().0.load(Ordering::SeqCst);
+                        let next = !cur;
+                        app.state::<KeepAwakeFlag>().0.store(next, Ordering::SeqCst);
+                        app.state::<DimmerController>().set_keep_awake(next);
+                        let _ = app.emit("keep-awake-changed", next);
+                    }
                     "toggle_dimmer" => {
                         let updated = {
                             let st = app.state::<AppState>();
@@ -597,21 +1501,18 @@ pub fn run() {
                 sync_dimmer(&handle);
 
                 let app_for_win = handle.clone();
-                let win_clone = main_win.clone();
                 main_win.on_window_event(move |event| match event {
                     WindowEvent::Focused(false) => {
                         let state = app_for_win.state::<AppState>();
                         let pinned = *state.is_pinned.lock().unwrap();
                         let hide_on_blur = state.data.lock().unwrap().settings.hide_on_blur;
                         if !pinned && hide_on_blur {
-                            let _ = win_clone.hide();
-                            app_for_win.state::<DimmerController>().raise_topmost(None);
+                            dismiss_main_window(&app_for_win, false);
                         }
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = win_clone.hide();
-                        app_for_win.state::<DimmerController>().raise_topmost(None);
+                        dismiss_main_window(&app_for_win, true);
                     }
                     _ => {}
                 });
@@ -628,8 +1529,32 @@ pub fn run() {
             save_dock_layout,
             update_dimmer,
             raise_dimmer_now,
+            pick_screen_color,
+            pick_window_to_pin,
+            clear_recent_colors,
+            fetch_agy_models,
+            fetch_gemini_api_models,
+            set_keep_awake,
+            get_keep_awake,
+            get_timer_state,
+            start_timer,
+            pause_timer,
+            reset_timer,
+            dismiss_timer_alarm,
+            snooze_timer,
+            get_audio_state,
+            set_default_audio_device,
+            set_master_volume,
+            save_ai_settings,
+            save_gemini_api_key,
+            has_gemini_api_key,
+            send_ai_prompt,
+            delete_chat_session,
+            clear_chat_sessions,
+            get_data_dir_path,
             save_links,
             upsert_account,
+            toggle_account_enabled,
             delete_account,
             update_manual_usage,
             clear_account_profile,

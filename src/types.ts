@@ -7,18 +7,18 @@ export const PROVIDER_META: Record<
   claude: {
     name: "Claude",
     defaultUrl: "https://claude.ai/new#settings/usage",
-    defaultColor: "#d97757",
+    defaultColor: "#e88a5a",
   },
   gemini: {
     name: "Gemini",
     defaultUrl: "https://gemini.google.com/usage",
-    defaultColor: "#4e8df5",
+    defaultColor: "#5b9bf8",
   },
   antigravity: {
     name: "Antigravity",
     defaultUrl:
       "https://antigravity.google.com/remote?settingsOpen=true&settingsScreen=Models",
-    defaultColor: "#10b981",
+    defaultColor: "#34d399",
   },
 };
 
@@ -67,6 +67,7 @@ export interface NoteItem {
   updatedAt: string;
   archived: boolean;
   archivedAt?: string | null;
+  pinned?: boolean;
 }
 
 export interface QuickLink {
@@ -78,13 +79,47 @@ export interface QuickLink {
   browserExecutable?: string | null;
 }
 
-export type WidgetId = "links" | "counter" | "dimmer" | "usage" | "memo";
+export type WidgetId =
+  | "links"
+  | "counter"
+  | "dimmer"
+  | "rnd"
+  | "usage"
+  | "audio"
+  | "picker"
+  | "timer";
 
 export interface DimmerSettings {
   enabled: boolean;
   opacityPercent: number;
   excludeFromCapture: boolean;
   keepOnTop: boolean;
+}
+
+export interface AiChatSettings {
+  backend: "agy_cli" | "gemini_api" | string;
+  model: string;
+  effort: "auto" | "low" | "medium" | "high" | string;
+}
+
+export interface AgyModelOption {
+  id: string;
+  label: string;
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant" | string;
+  content: string;
+  createdAt: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  modelLabel: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: ChatMessage[];
 }
 
 export interface DockLayout {
@@ -111,6 +146,8 @@ export interface AppSettings {
   followCursorMonitor: boolean;
   autostart: boolean;
   useOffscreenCapture: boolean;
+  backgroundPollingEnabled: boolean;
+  backgroundPollingMinutes: number;
 }
 
 export interface AppData {
@@ -122,6 +159,9 @@ export interface AppData {
   widgetLayout: Record<string, WidgetRect>;
   dockLayout: DockLayout;
   dimmer: DimmerSettings;
+  recentColors: string[];
+  aiChat: AiChatSettings;
+  chatSessions: ChatSession[];
 }
 
 export interface ManualUsageInput {
@@ -132,4 +172,35 @@ export interface ManualUsageInput {
   weeklyPercent: number | null;
   weeklyResetText: string | null;
   weeklyResetsAt: string | null;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface AudioStatePayload {
+  devices: AudioDeviceInfo[];
+  volumePercent: number;
+  muted: boolean;
+}
+
+export interface TimerSnapshot {
+  running: boolean;
+  ringing: boolean;
+  label: string;
+  remainingSeconds: number;
+  totalSeconds: number;
+}
+
+export interface AiStreamChunk {
+  requestId: string;
+  delta: string;
+  fullText: string;
+}
+
+export interface WindowPinResult {
+  title: string;
+  pinned: boolean;
 }

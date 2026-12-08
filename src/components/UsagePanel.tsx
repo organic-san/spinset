@@ -30,47 +30,46 @@ function UsageRing({
       ? Math.max(0, Math.min(100, Math.round(100 - usedPct)))
       : Math.max(0, Math.min(100, Math.round(usedPct)));
 
-  const r = 14;
+  const r = 16;
   const circ = 2 * Math.PI * r;
   const fillRatio = displayPct !== null ? displayPct / 100 : 0;
   const dashOffset = circ * (1 - fillRatio);
 
-  // Color always reflects quota health (based on usedPct): green = plenty left, amber = medium, rose = nearly exhausted
-  let stroke = "#3f3f46";
-  let textColor = "text-zinc-500";
+  let stroke = "#52525b";
+  let textColor = "text-zinc-400";
   if (usedPct !== null) {
     if (usedPct >= 85) {
-      stroke = "#f43f5e";
-      textColor = "text-rose-300";
+      stroke = "#ec7a88";
+      textColor = "text-rose-200";
     } else if (usedPct >= 60) {
-      stroke = "#fbbf24";
-      textColor = "text-amber-300";
+      stroke = "#eca968";
+      textColor = "text-[#f5cca2]";
     } else {
-      stroke = "#34d399";
-      textColor = "text-emerald-300";
+      stroke = "#52d196";
+      textColor = "text-emerald-200";
     }
   }
 
   return (
-    <div className="flex flex-col items-center w-11 shrink-0" title={tooltip}>
-      <div className="relative flex h-9 w-9 items-center justify-center">
-        <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
+    <div className="flex flex-col items-center w-14 shrink-0" title={tooltip}>
+      <div className="relative flex h-11 w-11 items-center justify-center">
+        <svg className="h-11 w-11 -rotate-90" viewBox="0 0 40 40">
           <circle
-            cx="18"
-            cy="18"
+            cx="20"
+            cy="20"
             r={r}
             fill="none"
-            stroke="#27272a"
-            strokeWidth="3.2"
+            stroke="rgba(255,255,255,0.1)"
+            strokeWidth="3.5"
           />
           {displayPct !== null && (
             <circle
-              cx="18"
-              cy="18"
+              cx="20"
+              cy="20"
               r={r}
               fill="none"
               stroke={stroke}
-              strokeWidth="3.2"
+              strokeWidth="3.5"
               strokeLinecap="round"
               strokeDasharray={circ}
               strokeDashoffset={dashOffset}
@@ -79,12 +78,12 @@ function UsageRing({
           )}
         </svg>
         <span
-          className={`absolute font-mono text-[9px] font-bold leading-none ${textColor}`}
+          className={`absolute font-mono text-[10.5px] font-bold leading-none ${textColor}`}
         >
           {displayPct !== null ? `${displayPct}%` : "—"}
         </span>
       </div>
-      <span className="mt-0.5 max-w-[46px] truncate font-mono text-[9px] leading-tight text-zinc-400">
+      <span className="mt-0.5 max-w-[56px] truncate font-mono text-[10.5px] leading-tight text-zinc-300">
         {countdown !== "—" ? countdown : label}
       </span>
     </div>
@@ -110,23 +109,22 @@ export function UsagePanel({
       <div className="py-4 text-center">
         <button
           onClick={onOpenSettings}
-          className="rounded-lg bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+          className="rounded-xl bg-[#eca968] px-3 py-1.5 text-xs font-semibold text-[#1c1917] hover:bg-[#f2ba82]"
         >
-          + 設定帳號
+          + 啟用或新增帳號
         </button>
       </div>
     );
   }
 
   return (
-    <div className="space-y-1.5">
-      {/* Legend aligned pixel-for-pixel with the two rings inside each card */}
-      <div className="flex items-center justify-between gap-2 px-2.5 text-[9px] uppercase tracking-wider text-zinc-500">
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2 px-3 text-[10.5px] font-medium uppercase tracking-wider text-zinc-400">
         <span className="flex-1" />
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="w-11 text-center">5H</span>
-          <span className="w-11 text-center">7D</span>
-          <span className="w-6 shrink-0" />
+          <span className="w-14 text-center">5H</span>
+          <span className="w-14 text-center">7D</span>
+          <span className="w-7 shrink-0" />
         </div>
       </div>
 
@@ -164,36 +162,35 @@ export function UsagePanel({
         return (
           <div
             key={acc.id}
-            className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800/75 bg-zinc-900/55 px-2.5 py-1.5 hover:border-zinc-700/80 transition"
+            className="flex items-center justify-between gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 hover:border-white/[0.16] hover:bg-white/[0.06] transition"
           >
-            {/* Account label (click to refresh single account) */}
             <button
               onClick={() => api.refreshAccountNow(acc.id)}
               disabled={isFetching}
               title={`點擊立即更新 ${acc.label} (${PROVIDER_META[acc.provider].name}) · ${formatRelativeAge(acc.usage.lastUpdatedAt, nowMs)}`}
               className="flex min-w-0 flex-1 flex-col items-start text-left group"
             >
-              <div className="flex w-full items-center gap-1.5">
+              <div className="flex w-full items-center gap-2">
                 <span
-                  className="h-2 w-2 shrink-0 rounded-full"
+                  className="h-2.5 w-2.5 shrink-0 rounded-full"
                   style={{ backgroundColor: acc.color }}
                 />
-                <span className="truncate text-xs font-medium text-zinc-100 group-hover:text-indigo-200">
+                <span className="truncate text-[13.5px] font-semibold text-zinc-100 group-hover:text-[#eca968] transition">
                   {acc.label}
                 </span>
               </div>
-              <div className="mt-0.5 flex items-center gap-1 pl-3.5 text-[9px] text-zinc-500">
+              <div className="mt-0.5 flex items-center gap-1 pl-4 text-[11px] text-zinc-400">
                 {isFetching ? (
-                  <span className="flex items-center gap-0.5 text-indigo-300">
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  <span className="flex items-center gap-1 text-[#eca968]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
                     更新中
                   </span>
                 ) : hasWarn ? (
                   <span
-                    className="flex items-center gap-0.5 text-amber-300"
+                    className="flex items-center gap-1 text-[#eca968]"
                     title={acc.usage.statusMessage ?? ""}
                   >
-                    <AlertTriangle className="h-2.5 w-2.5" />
+                    <AlertTriangle className="h-3 w-3" />
                     {needsLogin ? "需登入" : "逾時"}
                   </span>
                 ) : (
@@ -202,7 +199,6 @@ export function UsagePanel({
               </div>
             </button>
 
-            {/* Circular Rings: 5h & 1w */}
             <div className="flex items-center gap-1.5 shrink-0">
               <UsageRing
                 usedPct={fiveUsed}
@@ -215,19 +211,19 @@ export function UsagePanel({
                 usedPct={weekUsed}
                 showRemaining={showRemaining}
                 countdown={weekCd.text}
-                label="1w"
+                label="7d"
                 tooltip={weekTip}
               />
               <button
                 onClick={() => api.openAccountWebview(acc.id)}
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
+                className={`flex h-7 w-7 items-center justify-center rounded-xl transition ${
                   needsLogin
-                    ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
-                    : "text-zinc-500 hover:bg-zinc-800 hover:text-zinc-100"
+                    ? "bg-[#eca968]/20 text-[#eca968] hover:bg-[#eca968]/30"
+                    : "text-zinc-400 hover:bg-white/[0.1] hover:text-white"
                 }`}
                 title="開啟官網頁面（登入或直接檢視）"
               >
-                <ExternalLink className="h-3.5 w-3.5" />
+                <ExternalLink className="h-4 w-4" />
               </button>
             </div>
           </div>

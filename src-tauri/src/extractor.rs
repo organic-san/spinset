@@ -10,6 +10,7 @@ use crate::storage;
 pub struct AppState {
     pub data: Mutex<AppData>,
     pub is_pinned: Mutex<bool>,
+    pub last_foreground: Mutex<Option<(isize, isize, u32)>>, // (top_hwnd, focus_hwnd, pid)
     pub capture_tx: mpsc::UnboundedSender<CaptureJob>,
     pub active_captures: Arc<Mutex<HashSet<String>>>,
     pub running_capture_labels: Arc<Mutex<HashMap<String, String>>>,
@@ -20,6 +21,7 @@ pub struct AppState {
 pub struct CaptureJob {
     pub account_id: String,
     pub force: bool,
+    pub override_ttl_minutes: Option<u64>,
 }
 
 const MSG_PREFIX: &str = "__SPINSET_MSG__:";
@@ -585,7 +587,12 @@ async fn process_single_job(app: &AppHandle, job: CaptureJob) {
     };
 
     if !job.force {
-        if !account.enabled || !account.auto_refresh_on_show {
+        if !account.enabled {
+            state.active_captures.lock().unwrap().remove(&job.account_id);
+            return;
+        }
+        // For overlay-show triggers (override_ttl_minutes == None), respect per-account auto_refresh_on_show
+        if job.override_ttl_minutes.is_none() && !account.auto_refresh_on_show {
             state.active_captures.lock().unwrap().remove(&job.account_id);
             return;
         }
@@ -593,18 +600,20 @@ async fn process_single_job(app: &AppHandle, job: CaptureJob) {
             state.active_captures.lock().unwrap().remove(&job.account_id);
             return;
         }
-        if within_cooldown(
-            account.usage.last_attempt_at.as_deref(),
-            settings.min_cooldown_seconds,
-        ) {
+        let ttl = job.override_ttl_minutes.unwrap_or_else(|| {
+            if account.ttl_minutes > 0 {
+                account.ttl_minutes
+            } else {
+                settings.default_ttl_minutes
+            }
+        });
+        let effective_cooldown = settings
+            .min_cooldown_seconds
+            .min(ttl.saturating_mul(60).saturating_sub(10).max(15));
+        if within_cooldown(account.usage.last_attempt_at.as_deref(), effective_cooldown) {
             state.active_captures.lock().unwrap().remove(&job.account_id);
             return;
         }
-        let ttl = if account.ttl_minutes > 0 {
-            account.ttl_minutes
-        } else {
-            settings.default_ttl_minutes
-        };
         if !is_stale(account.usage.last_updated_at.as_deref(), ttl) {
             state.active_captures.lock().unwrap().remove(&job.account_id);
             return;
@@ -777,7 +786,12 @@ fn mark_error(app: &AppHandle, account_id: &str, status: FetchStatus, msg: Strin
     let _ = app.emit("data-updated", updated_data);
 }
 
-pub fn enqueue_account(app: &AppHandle, account_id: String, force: bool) {
+pub fn enqueue_account(
+    app: &AppHandle,
+    account_id: String,
+    force: bool,
+    override_ttl_minutes: Option<u64>,
+) {
     let state = app.state::<AppState>();
     if state.open_login_accounts.lock().unwrap().contains(&account_id) {
         return;
@@ -789,7 +803,11 @@ pub fn enqueue_account(app: &AppHandle, account_id: String, force: bool) {
         }
         active.insert(account_id.clone());
     }
-    let _ = state.capture_tx.send(CaptureJob { account_id, force });
+    let _ = state.capture_tx.send(CaptureJob {
+        account_id,
+        force,
+        override_ttl_minutes,
+    });
 }
 
 pub fn enqueue_stale_accounts(app: &AppHandle, force: bool) {
@@ -803,7 +821,22 @@ pub fn enqueue_stale_accounts(app: &AppHandle, force: bool) {
             .collect()
     };
     for id in ids {
-        enqueue_account(app, id, force);
+        enqueue_account(app, id, force, None);
+    }
+}
+
+pub fn enqueue_background_poll(app: &AppHandle, interval_minutes: u64) {
+    let state = app.state::<AppState>();
+    let ids: Vec<String> = {
+        let data = state.data.lock().unwrap();
+        data.accounts
+            .iter()
+            .filter(|a| a.enabled && a.usage.status != FetchStatus::NeedsLogin)
+            .map(|a| a.id.clone())
+            .collect()
+    };
+    for id in ids {
+        enqueue_account(app, id, false, Some(interval_minutes.max(1)));
     }
 }
 
