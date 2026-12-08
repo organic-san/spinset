@@ -1,0 +1,135 @@
+export type Provider = "claude" | "gemini" | "antigravity";
+
+export const PROVIDER_META: Record<
+  Provider,
+  { name: string; defaultUrl: string; defaultColor: string }
+> = {
+  claude: {
+    name: "Claude",
+    defaultUrl: "https://claude.ai/new#settings/usage",
+    defaultColor: "#d97757",
+  },
+  gemini: {
+    name: "Gemini",
+    defaultUrl: "https://gemini.google.com/usage",
+    defaultColor: "#4e8df5",
+  },
+  antigravity: {
+    name: "Antigravity",
+    defaultUrl:
+      "https://antigravity.google.com/remote?settingsOpen=true&settingsScreen=Models",
+    defaultColor: "#10b981",
+  },
+};
+
+export interface UsageWindowSnapshot {
+  percent: number | null;
+  resetText: string | null;
+  resetsAt: string | null;
+}
+
+export type FetchStatus =
+  | "idle"
+  | "queued"
+  | "fetching"
+  | "ok"
+  | "needs_login"
+  | "timeout"
+  | "error";
+
+export interface UsageSnapshot {
+  fiveHour: UsageWindowSnapshot;
+  weekly: UsageWindowSnapshot;
+  status: FetchStatus;
+  statusMessage: string | null;
+  lastUpdatedAt: string | null;
+  lastAttemptAt: string | null;
+  rawSnippet: string | null;
+  source: string;
+}
+
+export interface AccountConfig {
+  id: string;
+  provider: Provider;
+  label: string;
+  color: string;
+  url: string;
+  enabled: boolean;
+  autoRefreshOnShow: boolean;
+  ttlMinutes: number;
+  usage: UsageSnapshot;
+}
+
+export interface NoteItem {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: string;
+  archived: boolean;
+  archivedAt?: string | null;
+}
+
+export interface QuickLink {
+  id: string;
+  title: string;
+  url: string;
+  category: string;
+  browserProfile?: string | null;
+  browserExecutable?: string | null;
+}
+
+export type WidgetId = "links" | "counter" | "dimmer" | "usage" | "memo";
+
+export interface DimmerSettings {
+  enabled: boolean;
+  opacityPercent: number;
+  excludeFromCapture: boolean;
+  keepOnTop: boolean;
+}
+
+export interface DockLayout {
+  left: WidgetId[];
+  right: WidgetId[];
+  hidden: WidgetId[];
+}
+
+export interface WidgetRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  visible: boolean;
+  z: number;
+}
+
+export interface AppSettings {
+  hotkey: string;
+  defaultTtlMinutes: number;
+  minCooldownSeconds: number;
+  captureTimeoutSeconds: number;
+  hideOnBlur: boolean;
+  followCursorMonitor: boolean;
+  autostart: boolean;
+  useOffscreenCapture: boolean;
+}
+
+export interface AppData {
+  settings: AppSettings;
+  accounts: AccountConfig[];
+  notes: NoteItem[];
+  links: QuickLink[];
+  counterText: string;
+  widgetLayout: Record<string, WidgetRect>;
+  dockLayout: DockLayout;
+  dimmer: DimmerSettings;
+}
+
+export interface ManualUsageInput {
+  accountId: string;
+  fiveHourPercent: number | null;
+  fiveHourResetText: string | null;
+  fiveHourResetsAt: string | null;
+  weeklyPercent: number | null;
+  weeklyResetText: string | null;
+  weeklyResetsAt: string | null;
+}
