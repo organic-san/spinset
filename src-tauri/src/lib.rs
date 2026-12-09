@@ -2,6 +2,7 @@ mod ai_chat;
 mod alarm;
 mod audio;
 mod color_picker;
+mod converter;
 mod dimmer;
 mod extractor;
 mod models;
@@ -46,6 +47,7 @@ impl Drop for PickingGuard {
 }
 
 struct PickerActiveFlag(Arc<AtomicBool>);
+struct DialogActiveFlag(Arc<AtomicBool>);
 struct KeepAwakeFlag(Arc<AtomicBool>);
 struct TimerRuntime(Arc<Mutex<TimerSnapshot>>);
 
@@ -851,6 +853,211 @@ async fn pick_window_to_pin(
 }
 
 #[tauri::command]
+fn get_convert_output_dir(app: AppHandle) -> Result<String, String> {
+    let configured = {
+        let st = app.state::<AppState>();
+        let d = st.data.lock().unwrap();
+        d.settings.convert_output_dir.clone()
+    };
+    let dir = converter::resolve_output_dir(&app, &configured)?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_convert_output_dir(app: AppHandle) -> Result<(), String> {
+    let configured = {
+        let st = app.state::<AppState>();
+        let d = st.data.lock().unwrap();
+        d.settings.convert_output_dir.clone()
+    };
+    let dir = converter::resolve_output_dir(&app, &configured)?;
+    dismiss_main_window(&app, false);
+    #[cfg(windows)]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("無法開啟輸出資料夾: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        app.opener()
+            .open_path(dir.to_string_lossy(), None::<&str>)
+            .map_err(|e| format!("無法開啟輸出資料夾: {e}"))
+    }
+}
+
+#[tauri::command]
+async fn pick_convert_output_dir(app: AppHandle) -> Result<Option<AppData>, String> {
+    let flag = Arc::clone(&app.state::<DialogActiveFlag>().0);
+    flag.store(true, Ordering::SeqCst);
+    let _guard = PickingGuard(flag);
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(false);
+    }
+
+    let current_dir = get_convert_output_dir(app.clone()).ok();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("選擇轉檔輸出資料夾");
+        if let Some(dir) = current_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.pick_folder()
+    })
+    .await
+    .map_err(|e| format!("選取資料夾錯誤: {e}"))?;
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_focus();
+    }
+
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+
+    let updated = {
+        let st = app.state::<AppState>();
+        let mut data = st.data.lock().unwrap();
+        data.settings.convert_output_dir = folder.to_string_lossy().to_string();
+        let cloned = data.clone();
+        storage::save_data(&app, &cloned)?;
+        cloned
+    };
+    let _ = app.emit("data-updated", updated.clone());
+    Ok(Some(updated))
+}
+
+#[tauri::command]
+async fn pick_and_convert_files(
+    app: AppHandle,
+    options: converter::ConvertOptions,
+    hide_overlay: Option<bool>,
+) -> Result<Option<converter::ConvertBatchResult>, String> {
+    let should_hide = hide_overlay.unwrap_or(false);
+    let flag = Arc::clone(&app.state::<DialogActiveFlag>().0);
+    flag.store(true, Ordering::SeqCst);
+    let _guard = PickingGuard(flag);
+
+    if should_hide {
+        dismiss_main_window(&app, false);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    } else if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(false);
+    }
+
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("選擇要轉換的圖片或 PDF（可多選）")
+            .add_filter(
+                "圖片與 PDF",
+                &[
+                    "png", "jpg", "jpeg", "webp", "bmp", "gif", "ico", "tif", "tiff", "heic",
+                    "heif", "avif", "pdf",
+                ],
+            )
+            .add_filter("所有檔案", &["*"])
+            .pick_files()
+    })
+    .await
+    .map_err(|e| format!("開啟選檔視窗失敗: {e}"))?;
+
+    if !should_hide {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.set_always_on_top(true);
+            let _ = win.set_focus();
+        }
+    }
+
+    let Some(paths) = picked else {
+        return Ok(None);
+    };
+    if paths.is_empty() {
+        return Ok(None);
+    }
+
+    let configured = {
+        let st = app.state::<AppState>();
+        let d = st.data.lock().unwrap();
+        d.settings.convert_output_dir.clone()
+    };
+    let out_dir = converter::resolve_output_dir(&app, &configured)?;
+    let path_strings: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let sources = converter::read_path_inputs(path_strings)?;
+        converter::convert_sources(sources, &out_dir, &options)
+    })
+    .await
+    .map_err(|e| format!("轉檔執行緒錯誤: {e}"))??;
+
+    if should_hide && !result.items.is_empty() {
+        let _ = app
+            .notification()
+            .builder()
+            .title("Spinset 轉檔完成")
+            .body(&format!(
+                "已轉存 {} 個項目至 {}",
+                result.items.len(),
+                result.output_dir
+            ))
+            .show();
+    }
+
+    Ok(Some(result))
+}
+
+#[tauri::command]
+async fn convert_dropped_files(
+    app: AppHandle,
+    files: Vec<converter::DroppedFileInput>,
+    options: converter::ConvertOptions,
+) -> Result<converter::ConvertBatchResult, String> {
+    if files.is_empty() {
+        return Err("沒有可轉換的檔案".to_string());
+    }
+    let configured = {
+        let st = app.state::<AppState>();
+        let d = st.data.lock().unwrap();
+        d.settings.convert_output_dir.clone()
+    };
+    let out_dir = converter::resolve_output_dir(&app, &configured)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let sources = converter::decode_dropped_inputs(files)?;
+        converter::convert_sources(sources, &out_dir, &options)
+    })
+    .await
+    .map_err(|e| format!("轉檔執行緒錯誤: {e}"))?
+}
+
+#[tauri::command]
+async fn convert_clipboard_image(
+    app: AppHandle,
+    options: converter::ConvertOptions,
+) -> Result<converter::ConvertBatchResult, String> {
+    let configured = {
+        let st = app.state::<AppState>();
+        let d = st.data.lock().unwrap();
+        d.settings.convert_output_dir.clone()
+    };
+    let out_dir = converter::resolve_output_dir(&app, &configured)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = converter::read_clipboard_image_bytes()?;
+        let name = format!("clipboard_{}.png", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+        converter::convert_sources(vec![(name, bytes)], &out_dir, &options)
+    })
+    .await
+    .map_err(|e| format!("剪貼簿轉檔執行緒錯誤: {e}"))?
+}
+
+#[tauri::command]
 fn clear_recent_colors(app: AppHandle, state: State<'_, AppState>) -> Result<AppData, String> {
     let updated = {
         let mut data = state.data.lock().unwrap();
@@ -1412,9 +1619,11 @@ pub fn run() {
             let open_login_accounts = Arc::new(Mutex::new(HashSet::new()));
 
             let picker_active = Arc::new(AtomicBool::new(false));
+            let dialog_active = Arc::new(AtomicBool::new(false));
             let keep_awake = Arc::new(AtomicBool::new(false));
             let timer_rt = Arc::new(Mutex::new(TimerSnapshot::default()));
             app.manage(PickerActiveFlag(Arc::clone(&picker_active)));
+            app.manage(DialogActiveFlag(Arc::clone(&dialog_active)));
             app.manage(KeepAwakeFlag(Arc::clone(&keep_awake)));
             app.manage(TimerRuntime(Arc::clone(&timer_rt)));
             app.manage(AgyActivityState(Arc::new(AgyActivityInner {
@@ -1614,6 +1823,13 @@ pub fn run() {
                 let app_for_win = handle.clone();
                 main_win.on_window_event(move |event| match event {
                     WindowEvent::Focused(false) => {
+                        if app_for_win
+                            .state::<DialogActiveFlag>()
+                            .0
+                            .load(Ordering::SeqCst)
+                        {
+                            return;
+                        }
                         if suppress_spurious_agy_blur(&app_for_win) {
                             return;
                         }
@@ -1645,6 +1861,12 @@ pub fn run() {
             raise_dimmer_now,
             pick_screen_color,
             pick_window_to_pin,
+            get_convert_output_dir,
+            open_convert_output_dir,
+            pick_convert_output_dir,
+            pick_and_convert_files,
+            convert_dropped_files,
+            convert_clipboard_image,
             clear_recent_colors,
             fetch_agy_models,
             fetch_gemini_api_models,

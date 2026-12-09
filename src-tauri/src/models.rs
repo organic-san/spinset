@@ -218,6 +218,7 @@ impl Default for DockLayout {
                 "audio".to_string(),
                 "picker".to_string(),
                 "timer".to_string(),
+                "convert".to_string(),
             ],
             hidden: vec![],
         }
@@ -240,6 +241,8 @@ pub struct AppSettings {
     pub background_polling_enabled: bool,
     #[serde(default = "default_bg_polling_minutes")]
     pub background_polling_minutes: u64,
+    #[serde(default)]
+    pub convert_output_dir: String,
 }
 
 fn default_bg_polling_enabled() -> bool {
@@ -263,6 +266,7 @@ impl Default for AppSettings {
             use_offscreen_capture: false,
             background_polling_enabled: true,
             background_polling_minutes: 5,
+            convert_output_dir: String::new(),
         }
     }
 }
