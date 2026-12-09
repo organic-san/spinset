@@ -87,7 +87,8 @@ export type WidgetId =
   | "usage"
   | "audio"
   | "picker"
-  | "timer";
+  | "timer"
+  | "convert";
 
 export interface DimmerSettings {
   enabled: boolean;
@@ -148,6 +149,7 @@ export interface AppSettings {
   useOffscreenCapture: boolean;
   backgroundPollingEnabled: boolean;
   backgroundPollingMinutes: number;
+  convertOutputDir?: string;
 }
 
 export interface AppData {
@@ -203,4 +205,35 @@ export interface AiStreamChunk {
 export interface WindowPinResult {
   title: string;
   pinned: boolean;
+}
+
+export type ConvertFormat = "png" | "jpg" | "webp" | "ico" | "bmp" | "pdf";
+
+export interface ConvertOptions {
+  targetFormat: ConvertFormat;
+  quality: number;
+  maxWidth: number | null;
+  bgFill: "white" | "black";
+  mergePdf: boolean;
+  pdfScale: number;
+}
+
+export interface DroppedFileInput {
+  name: string;
+  bytesBase64: string;
+}
+
+export interface ConvertedFileRecord {
+  sourceName: string;
+  outputPath: string;
+  outputName: string;
+  inputBytes: number;
+  outputBytes: number;
+  pages?: number | null;
+}
+
+export interface ConvertBatchResult {
+  outputDir: string;
+  items: ConvertedFileRecord[];
+  errors: string[];
 }

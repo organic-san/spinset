@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   Archive,
+  ArrowLeftRight,
   ArrowUpToLine,
   BellRing,
   Bookmark,
@@ -11,6 +12,7 @@ import {
   Coffee,
   Copy,
   Dices,
+  FolderOpen,
   GripVertical,
   Hash,
   LayoutGrid,
@@ -27,6 +29,7 @@ import {
 import { api } from "./api";
 import type {
   AppData,
+  ConvertOptions,
   DockLayout,
   NoteItem,
   TimerSnapshot,
@@ -41,6 +44,11 @@ import { ColorPickerPanel } from "./components/ColorPickerPanel";
 import { AudioPanel } from "./components/AudioPanel";
 import { RandomPanel } from "./components/RandomPanel";
 import { TimerPanel, formatMmSs } from "./components/TimerPanel";
+import {
+  ConvertModal,
+  ConvertPanel,
+  DEFAULT_CONVERT_OPTIONS,
+} from "./components/ConvertPanel";
 import { AiQuickChat } from "./components/AiQuickChat";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { formatRelativeAge } from "./utils/textStats";
@@ -54,10 +62,17 @@ const ALL_WIDGETS: WidgetId[] = [
   "audio",
   "picker",
   "timer",
+  "convert",
 ];
 
 const LEFT_DEFAULTS: WidgetId[] = ["links", "counter", "dimmer", "rnd"];
-const RIGHT_DEFAULTS: WidgetId[] = ["usage", "audio", "picker", "timer"];
+const RIGHT_DEFAULTS: WidgetId[] = [
+  "usage",
+  "audio",
+  "picker",
+  "timer",
+  "convert",
+];
 
 const DEFAULT_DOCK: DockLayout = {
   left: LEFT_DEFAULTS,
@@ -105,6 +120,10 @@ export function App() {
   const [dock, setDock] = useState<DockLayout>(DEFAULT_DOCK);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [convertModalOpen, setConvertModalOpen] = useState(false);
+  const [convertOptions, setConvertOptions] = useState<ConvertOptions>(
+    DEFAULT_CONVERT_OPTIONS
+  );
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
   const [aiChatActive, setAiChatActive] = useState(false);
   const [linkManageMode, setLinkManageMode] = useState(false);
@@ -190,6 +209,7 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (editingMemoId) setEditingMemoId(null);
+        else if (convertModalOpen) setConvertModalOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
         else if (historyOpen) setHistoryOpen(false);
         else if (toolsDrawerOpen) setToolsDrawerOpen(false);
@@ -198,7 +218,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [editingMemoId, settingsOpen, historyOpen, toolsDrawerOpen]);
+  }, [editingMemoId, convertModalOpen, settingsOpen, historyOpen, toolsDrawerOpen]);
 
   const updateDock = (next: DockLayout) => {
     setDock(next);
@@ -449,6 +469,7 @@ export function App() {
     audio: { title: "Audio", icon: <Volume2 className="h-3.5 w-3.5" /> },
     picker: { title: "Picker", icon: <Pipette className="h-3.5 w-3.5" /> },
     timer: { title: "Timer", icon: <Timer className="h-3.5 w-3.5" /> },
+    convert: { title: "Convert", icon: <ArrowLeftRight className="h-3.5 w-3.5" /> },
   };
 
   const renderWidgetHeaderRight = (id: WidgetId) => {
@@ -503,6 +524,26 @@ export function App() {
         >
           <Trash2 className="h-3.5 w-3.5" />
         </button>
+      );
+    }
+    if (id === "convert") {
+      return (
+        <>
+          <button
+            onClick={() => api.openConvertOutputDir().catch(() => {})}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-[#eca968]"
+            title="開啟輸出資料夾"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={() => setConvertModalOpen(true)}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.1] hover:text-white"
+            title="進階轉檔模式（支援批次拖曳、壓縮品質與尺寸縮放）"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+        </>
       );
     }
     if (id === "usage") {
@@ -586,6 +627,13 @@ export function App() {
         return <ColorPickerPanel recentColors={data.recentColors ?? []} />;
       case "timer":
         return <TimerPanel timer={timer} onTimerUpdate={setTimer} />;
+      case "convert":
+        return (
+          <ConvertPanel
+            options={convertOptions}
+            onChangeOptions={setConvertOptions}
+          />
+        );
     }
   };
 
@@ -687,7 +735,7 @@ export function App() {
           setToolsDrawerOpen(false);
           return;
         }
-        if (!settingsOpen && !historyOpen && !drag?.active) {
+        if (!settingsOpen && !historyOpen && !convertModalOpen && !drag?.active) {
           api.hideMainWindow();
         }
       }}
@@ -1025,6 +1073,16 @@ export function App() {
           onDeletePermanent={handleDeleteMemoPermanent}
           onClearAll={handleClearArchivedMemos}
           onClose={() => setHistoryOpen(false)}
+        />
+      )}
+
+      {convertModalOpen && (
+        <ConvertModal
+          options={convertOptions}
+          customOutputDir={data.settings.convertOutputDir ?? ""}
+          onChangeOptions={setConvertOptions}
+          onDataUpdated={setData}
+          onClose={() => setConvertModalOpen(false)}
         />
       )}
 

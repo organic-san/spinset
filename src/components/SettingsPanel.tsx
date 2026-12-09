@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ExternalLink,
   Eye,
+  FolderOpen,
   KeyRound,
   Keyboard,
   Moon,
@@ -196,6 +197,7 @@ export function SettingsPanel({
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [hasApiKey, setHasApiKey] = useState(false);
   const [dataDirPath, setDataDirPath] = useState("");
+  const [effectiveConvertDir, setEffectiveConvertDir] = useState("");
 
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -259,6 +261,7 @@ export function SettingsPanel({
   useEffect(() => {
     api.hasGeminiApiKey().then(setHasApiKey).catch(() => {});
     api.getDataDirPath().then(setDataDirPath).catch(() => {});
+    api.getConvertOutputDir().then(setEffectiveConvertDir).catch(() => {});
   }, []);
 
   const notify = (msg: string, isError = false) => {
@@ -951,6 +954,74 @@ export function SettingsPanel({
                         }}
                       />
                     </div>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-white/[0.09] bg-white/[0.04] p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-zinc-100">
+                        圖片 / PDF 轉檔輸出資料夾
+                      </div>
+                      <div className="text-xs text-zinc-400">
+                        {settings.convertOutputDir
+                          ? "目前使用自訂路徑"
+                          : "預設輸出至 Windows 下載資料夾"}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const updated = await api.pickConvertOutputDir();
+                            if (updated) {
+                              setSettings(updated.settings);
+                              onDataUpdated(updated);
+                              api
+                                .getConvertOutputDir()
+                                .then(setEffectiveConvertDir)
+                                .catch(() => {});
+                              notify("已即時儲存");
+                            }
+                          } catch (err) {
+                            notify(String(err), true);
+                          }
+                        }}
+                        className="rounded-xl border border-white/[0.12] bg-white/[0.06] px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/[0.12] transition"
+                      >
+                        變更資料夾
+                      </button>
+                      {settings.convertOutputDir && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            applyGeneralSettings({ convertOutputDir: "" }, true);
+                            window.setTimeout(() => {
+                              api
+                                .getConvertOutputDir()
+                                .then(setEffectiveConvertDir)
+                                .catch(() => {});
+                            }, 150);
+                          }}
+                          className="rounded-xl p-1.5 text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-100"
+                          title="恢復預設下載資料夾"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => api.openConvertOutputDir().catch(() => {})}
+                        className="flex items-center gap-1 rounded-xl bg-white/[0.1] px-2.5 py-1.5 text-xs text-zinc-100 hover:bg-white/[0.16] transition"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5 text-[#eca968]" />
+                        開啟
+                      </button>
+                    </div>
+                  </div>
+                  <div className="truncate rounded-xl border border-white/[0.08] bg-black/25 px-3 py-2 font-mono text-xs text-zinc-300">
+                    {settings.convertOutputDir || effectiveConvertDir || "下載資料夾"}
                   </div>
                 </div>
               </div>

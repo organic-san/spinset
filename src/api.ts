@@ -7,8 +7,11 @@ import type {
   AppSettings,
   AudioStatePayload,
   ChatSession,
+  ConvertBatchResult,
+  ConvertOptions,
   DimmerSettings,
   DockLayout,
+  DroppedFileInput,
   ManualUsageInput,
   NoteItem,
   QuickLink,
@@ -32,6 +35,18 @@ export const api = {
   raiseDimmerNow: () => invoke<void>("raise_dimmer_now"),
   pickScreenColor: () => invoke<string | null>("pick_screen_color"),
   pickWindowToPin: () => invoke<WindowPinResult | null>("pick_window_to_pin"),
+  getConvertOutputDir: () => invoke<string>("get_convert_output_dir"),
+  openConvertOutputDir: () => invoke<void>("open_convert_output_dir"),
+  pickConvertOutputDir: () => invoke<AppData | null>("pick_convert_output_dir"),
+  pickAndConvertFiles: (options: ConvertOptions, hideOverlay = false) =>
+    invoke<ConvertBatchResult | null>("pick_and_convert_files", {
+      options,
+      hideOverlay,
+    }),
+  convertDroppedFiles: (files: DroppedFileInput[], options: ConvertOptions) =>
+    invoke<ConvertBatchResult>("convert_dropped_files", { files, options }),
+  convertClipboardImage: (options: ConvertOptions) =>
+    invoke<ConvertBatchResult>("convert_clipboard_image", { options }),
   clearRecentColors: () => invoke<AppData>("clear_recent_colors"),
   fetchAgyModels: () => invoke<AgyModelOption[]>("fetch_agy_models"),
   fetchGeminiApiModels: () => invoke<AgyModelOption[]>("fetch_gemini_api_models"),
