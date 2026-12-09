@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpToLine,
   CheckCircle2,
@@ -200,6 +200,9 @@ export function SettingsPanel({
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const generalSaveTimerRef = useRef<number | null>(null);
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
   const [snippetAccId, setSnippetAccId] = useState<string | null>(null);
 
   const [showAccForm, setShowAccForm] = useState(false);
@@ -292,17 +295,41 @@ export function SettingsPanel({
     else if (key.length === 1) mainKey = key.toUpperCase();
     parts.push(mainKey);
 
-    setSettings((prev) => ({ ...prev, hotkey: parts.join("+") }));
     setRecordingHotkey(false);
+    applyGeneralSettings({ hotkey: parts.join("+") }, true);
   };
 
-  const handleSaveGeneral = async () => {
+  const persistGeneralNow = async (next: AppSettings, fallbackPrev: AppSettings) => {
     try {
-      const updated = await api.saveSettings(settings);
+      const updated = await api.saveSettings(next);
       onDataUpdated(updated);
-      notify("一般設定已儲存並套用");
+      notify("已即時儲存");
     } catch (err) {
+      setSettings(fallbackPrev);
       notify(String(err), true);
+    }
+  };
+
+  const applyGeneralSettings = (
+    patch: Partial<AppSettings>,
+    immediate = true
+  ) => {
+    const prev = settingsRef.current;
+    const next: AppSettings = { ...prev, ...patch };
+    setSettings(next);
+
+    if (generalSaveTimerRef.current) {
+      window.clearTimeout(generalSaveTimerRef.current);
+      generalSaveTimerRef.current = null;
+    }
+
+    if (immediate) {
+      persistGeneralNow(next, prev);
+    } else {
+      generalSaveTimerRef.current = window.setTimeout(() => {
+        generalSaveTimerRef.current = null;
+        persistGeneralNow(settingsRef.current, prev);
+      }, 350);
     }
   };
 
@@ -443,10 +470,22 @@ export function SettingsPanel({
         </aside>
 
         <div className="flex flex-1 flex-col min-w-0">
-          <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.1] px-5">
-            <h2 className="text-sm font-semibold text-zinc-100">
-              {tabs.find((t) => t.id === activeTab)?.label}
-            </h2>
+          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-white/[0.1] px-5">
+            <div className="flex items-center gap-3 min-w-0">
+              <h2 className="shrink-0 text-sm font-semibold text-zinc-100">
+                {tabs.find((t) => t.id === activeTab)?.label}
+              </h2>
+              {statusMsg && (
+                <span className="truncate rounded-lg border border-emerald-400/35 bg-emerald-400/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200">
+                  {statusMsg}
+                </span>
+              )}
+              {errorMsg && (
+                <span className="truncate rounded-lg border border-rose-400/35 bg-rose-400/15 px-2.5 py-0.5 text-[11px] font-medium text-rose-200">
+                  {errorMsg}
+                </span>
+              )}
+            </div>
             <button
               onClick={onClose}
               className="rounded-xl p-1.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white"
@@ -456,16 +495,6 @@ export function SettingsPanel({
           </div>
 
           <div className="flex-1 overflow-y-auto p-5 space-y-4 custom-scroll">
-            {statusMsg && (
-              <div className="rounded-xl border border-emerald-400/35 bg-emerald-400/15 px-3.5 py-2 text-xs text-emerald-200">
-                {statusMsg}
-              </div>
-            )}
-            {errorMsg && (
-              <div className="rounded-xl border border-rose-400/35 bg-rose-400/15 px-3.5 py-2 text-xs text-rose-200">
-                {errorMsg}
-              </div>
-            )}
 
             {activeTab === "accounts" && (
               <div className="space-y-3">
@@ -743,13 +772,15 @@ export function SettingsPanel({
                       disabled={!settings.backgroundPollingEnabled}
                       value={settings.backgroundPollingMinutes ?? 5}
                       onChange={(e) =>
-                        setSettings((s) => ({
-                          ...s,
-                          backgroundPollingMinutes: Math.max(
-                            1,
-                            Number(e.target.value) || 1
-                          ),
-                        }))
+                        applyGeneralSettings(
+                          {
+                            backgroundPollingMinutes: Math.max(
+                              1,
+                              Number(e.target.value) || 1
+                            ),
+                          },
+                          false
+                        )
                       }
                       className="w-full rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 py-2 text-xs text-zinc-100 disabled:opacity-40"
                     />
@@ -763,10 +794,15 @@ export function SettingsPanel({
                       max={1440}
                       value={settings.defaultTtlMinutes}
                       onChange={(e) =>
-                        setSettings((s) => ({
-                          ...s,
-                          defaultTtlMinutes: Math.max(1, Number(e.target.value) || 5),
-                        }))
+                        applyGeneralSettings(
+                          {
+                            defaultTtlMinutes: Math.max(
+                              1,
+                              Number(e.target.value) || 5
+                            ),
+                          },
+                          false
+                        )
                       }
                       className="w-full rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 py-2 text-xs text-zinc-100"
                     />
@@ -780,13 +816,15 @@ export function SettingsPanel({
                       max={60}
                       value={settings.captureTimeoutSeconds}
                       onChange={(e) =>
-                        setSettings((s) => ({
-                          ...s,
-                          captureTimeoutSeconds: Math.max(
-                            8,
-                            Number(e.target.value) || 18
-                          ),
-                        }))
+                        applyGeneralSettings(
+                          {
+                            captureTimeoutSeconds: Math.max(
+                              8,
+                              Number(e.target.value) || 18
+                            ),
+                          },
+                          false
+                        )
                       }
                       className="w-full rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 py-2 text-xs text-zinc-100"
                     />
@@ -801,28 +839,28 @@ export function SettingsPanel({
                         "即使視窗收起，每 K 分鐘靜默更新啟用中的帳號",
                         settings.backgroundPollingEnabled ?? true,
                         (v: boolean) =>
-                          setSettings((s) => ({ ...s, backgroundPollingEnabled: v })),
+                          applyGeneralSettings({ backgroundPollingEnabled: v }, true),
                       ],
                       [
                         "失焦時自動收起",
                         "點擊其他視窗時自動隱藏 Spinset",
                         settings.hideOnBlur,
                         (v: boolean) =>
-                          setSettings((s) => ({ ...s, hideOnBlur: v })),
+                          applyGeneralSettings({ hideOnBlur: v }, true),
                       ],
                       [
                         "跟隨滑鼠所在螢幕展開",
                         "多螢幕時自動顯示在目前游標所在的螢幕",
                         settings.followCursorMonitor,
                         (v: boolean) =>
-                          setSettings((s) => ({ ...s, followCursorMonitor: v })),
+                          applyGeneralSettings({ followCursorMonitor: v }, true),
                       ],
                       [
                         "開機自動背景啟動",
                         "登入 Windows 時自動常駐於系統匣",
                         settings.autostart,
                         (v: boolean) =>
-                          setSettings((s) => ({ ...s, autostart: v })),
+                          applyGeneralSettings({ autostart: v }, true),
                       ],
                     ] as const
                   ).map(([title, desc, val, setter]) => (
@@ -877,7 +915,10 @@ export function SettingsPanel({
                           setDimmerSettings(next);
                           api
                             .updateDimmer(next)
-                            .then((updated) => onDataUpdated(updated))
+                            .then((updated) => {
+                              onDataUpdated(updated);
+                              notify("已即時儲存");
+                            })
                             .catch(() => {});
                         }}
                       />
@@ -902,22 +943,15 @@ export function SettingsPanel({
                           setDimmerSettings(next);
                           api
                             .updateDimmer(next)
-                            .then((updated) => onDataUpdated(updated))
+                            .then((updated) => {
+                              onDataUpdated(updated);
+                              notify("已即時儲存");
+                            })
                             .catch(() => {});
                         }}
                       />
                     </div>
                   </div>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    onClick={handleSaveGeneral}
-                    className="flex items-center gap-1.5 rounded-xl bg-[#eca968] px-4 py-2 text-xs font-semibold text-[#1c1917] hover:bg-[#f2ba82]"
-                  >
-                    <Save className="h-4 w-4" />
-                    儲存一般設定
-                  </button>
                 </div>
               </div>
             )}

@@ -11,8 +11,9 @@ mod window_pin;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -47,6 +48,105 @@ impl Drop for PickingGuard {
 struct PickerActiveFlag(Arc<AtomicBool>);
 struct KeepAwakeFlag(Arc<AtomicBool>);
 struct TimerRuntime(Arc<Mutex<TimerSnapshot>>);
+
+struct AgyActivityInner {
+    active_count: AtomicUsize,
+    last_spawn_ms: AtomicU64,
+}
+
+struct AgyActivityState(Arc<AgyActivityInner>);
+
+struct AgyActivityGuard(Arc<AgyActivityInner>);
+
+impl Drop for AgyActivityGuard {
+    fn drop(&mut self) {
+        self.0.active_count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn epoch_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn begin_agy_activity(app: &AppHandle) -> AgyActivityGuard {
+    let inner = Arc::clone(&app.state::<AgyActivityState>().0);
+    inner.active_count.fetch_add(1, Ordering::SeqCst);
+    inner
+        .last_spawn_ms
+        .store(epoch_millis_now(), Ordering::SeqCst);
+    AgyActivityGuard(inner)
+}
+
+#[cfg(windows)]
+fn suppress_spurious_agy_blur(app: &AppHandle) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_RBUTTON, VK_RWIN, VK_TAB,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, ShowWindow, SW_HIDE,
+    };
+
+    let inner = &app.state::<AgyActivityState>().0;
+    let active = inner.active_count.load(Ordering::SeqCst) > 0;
+    let last_spawn = inner.last_spawn_ms.load(Ordering::SeqCst);
+    let recently_spawned = epoch_millis_now().saturating_sub(last_spawn) < 4500;
+
+    if !active && !recently_spawned {
+        return false;
+    }
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut is_console_flash = false;
+        if !fg.is_null() {
+            let mut cls_buf = [0u16; 64];
+            let len = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+                if cls == "ConsoleWindowClass" {
+                    is_console_flash = true;
+                    // Immediately hide the stray console window spawned by agy's child process
+                    ShowWindow(fg, SW_HIDE);
+                }
+            }
+        }
+
+        let user_switching = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_TAB as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0;
+
+        if is_console_flash || (recently_spawned && !user_switching) {
+            let app_clone = app.clone();
+            std::thread::spawn(move || {
+                // Re-focus Spinset immediately and once more after the stray console closes
+                for delay_ms in [0u64, 45u64] {
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    if let Some(win) = app_clone.get_webview_window("main") {
+                        if win.is_visible().unwrap_or(false) {
+                            let _ = win.set_always_on_top(true);
+                            let _ = win.set_focus();
+                        }
+                    }
+                }
+            });
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(not(windows))]
+fn suppress_spurious_agy_blur(_app: &AppHandle) -> bool {
+    false
+}
 
 /// Fits the transparent HUD overlay across the active monitor's work area (Win+G style).
 /// Using the work area avoids Windows DWM turning exclusive-fullscreen transparent windows black
@@ -764,7 +864,8 @@ fn clear_recent_colors(app: AppHandle, state: State<'_, AppState>) -> Result<App
 }
 
 #[tauri::command]
-async fn fetch_agy_models() -> Result<Vec<AgyModelOption>, String> {
+async fn fetch_agy_models(app: AppHandle) -> Result<Vec<AgyModelOption>, String> {
+    let _agy_guard = begin_agy_activity(&app);
     ai_chat::list_agy_models().await
 }
 
@@ -941,6 +1042,12 @@ async fn send_ai_prompt(
             .map(|s| s.messages.clone())
             .unwrap_or_default();
         (data.ai_chat.clone(), hist)
+    };
+
+    let _agy_guard = if ai_settings.backend != "gemini_api" {
+        Some(begin_agy_activity(&app))
+    } else {
+        None
     };
 
     let reply = ai_chat::send_ai_message_stream(
@@ -1310,6 +1417,10 @@ pub fn run() {
             app.manage(PickerActiveFlag(Arc::clone(&picker_active)));
             app.manage(KeepAwakeFlag(Arc::clone(&keep_awake)));
             app.manage(TimerRuntime(Arc::clone(&timer_rt)));
+            app.manage(AgyActivityState(Arc::new(AgyActivityInner {
+                active_count: AtomicUsize::new(0),
+                last_spawn_ms: AtomicU64::new(0),
+            })));
             app.manage(AlarmController::new());
             app.manage(DimmerController::new());
 
@@ -1503,6 +1614,9 @@ pub fn run() {
                 let app_for_win = handle.clone();
                 main_win.on_window_event(move |event| match event {
                     WindowEvent::Focused(false) => {
+                        if suppress_spurious_agy_blur(&app_for_win) {
+                            return;
+                        }
                         let state = app_for_win.state::<AppState>();
                         let pinned = *state.is_pinned.lock().unwrap();
                         let hide_on_blur = state.data.lock().unwrap().settings.hide_on_blur;

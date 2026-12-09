@@ -596,7 +596,6 @@ export function App() {
     return (
       <aside
         ref={side === "left" ? leftColRef : rightColRef}
-        onClick={(e) => e.stopPropagation()}
         className={`flex flex-col gap-3 shrink-0 max-h-full overflow-y-auto custom-scroll rounded-2xl p-1 transition-colors ${
           side === "left" ? "w-[325px]" : "w-[360px]"
         } ${colHighlight ? "bg-[#eca968]/10 ring-1 ring-[#eca968]/45" : ""}`}
@@ -620,6 +619,7 @@ export function App() {
               )}
 
               <div
+                onClick={(e) => e.stopPropagation()}
                 className={`apple-card rounded-[20px] overflow-hidden transition ${
                   isBeingDragged ? "opacity-35 scale-[0.98]" : ""
                 }`}
