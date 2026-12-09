@@ -2,6 +2,8 @@
 
 Spinset 是一款個人的 Windows 輕量全域懸浮工具列（Tauri v2 + React + Rust），按下全域快捷鍵即可瞬間覆蓋於目前螢幕上方，集中管理日常高頻微工具、備忘與 AI 快問，放開或收起後不干擾原本的工作流程。
 
+![Spinset 介面截圖](./docs/screenshot.jpg)
+
 ## 核心功能
 
 - **AI 用量監控（Usage）**：集中追蹤多組 Claude、Gemini、Antigravity 帳號的 5 小時與每週配額，各帳號具獨立登入檔，支援背景定時捕捉與暫時停用。
